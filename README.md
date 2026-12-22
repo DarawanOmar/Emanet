@@ -158,6 +158,18 @@ bash scripts/update.sh
 
 It gets the newest version, installs, updates the database, builds, reloads and checks that the app answers. It stops at the first problem.
 
+### 7. Back up Emanet itself
+
+Emanet's own database holds your servers, schedules and backup history. Save it, and `.env` with it:
+
+```bash
+cd /srv/emanet
+(umask 077 && mysqldump --no-tablespaces -u emanet -p emanet > ~/emanet.sql && cp .env ~/emanet.env)
+```
+
+Copy both files off the server. To move to a new server, follow steps 1 to 3 there with
+the saved `.env`, load the database with `mysql -u emanet -p emanet < emanet.sql`, then go on from step 4.
+
 ## Settings
 
 In `.env`, for both Docker and PM2:

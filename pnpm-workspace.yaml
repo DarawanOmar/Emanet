@@ -5,3 +5,7 @@ onlyBuiltDependencies:
   - "@prisma/engines"
   - esbuild
   - prisma
+# Security fixes for packages Prisma's command-line tool pins. Remove each once Prisma ships it.
+overrides:
+  "effect@<3.22.1": "^3.22.1"
+  "mysql2@<3.25.0": "^3.25.0"
