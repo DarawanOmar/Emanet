@@ -153,12 +153,10 @@ sudo certbot --nginx -d backup.example.com --redirect
 
 ```bash
 cd /srv/emanet
-git pull
-pnpm install --frozen-lockfile
-pnpm db:deploy
-pnpm build
-pm2 reload ecosystem.config.cjs
+bash scripts/update.sh
 ```
+
+It gets the newest version, installs, updates the database, builds, reloads and checks that the app answers. It stops at the first problem.
 
 ## Settings
 
