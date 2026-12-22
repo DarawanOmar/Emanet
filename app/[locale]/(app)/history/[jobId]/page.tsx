@@ -230,7 +230,7 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
                     { label: t.jobs.sha256, value: <bdi className="code">{artifact.sha256}</bdi> },
                     { label: t.jobs.parts, value: <span className="num">{artifact.partCount}</span> },
                     ...(artifact.versionId
-                      ? [{ label: t.jobs.version, value: <bdi className="code">{artifact.versionId}</bdi> }]
+                      ? [{ label: artifact.storage.provider === "GDRIVE" ? t.jobs.driveFile : t.jobs.version, value: <bdi className="code">{artifact.versionId}</bdi> }]
                       : []),
                     ...(artifact.checkedAt && (artifact.status === "VERIFIED" || artifact.status === "MISSING")
                       ? [{ label: t.jobs.checkedInStorage, value: at(artifact.checkedAt) }]

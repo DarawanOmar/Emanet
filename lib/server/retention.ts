@@ -1,10 +1,10 @@
-import { DeleteObjectCommand } from "@aws-sdk/client-s3";
 import type { Prisma, RetentionMode } from "@/lib/generated/prisma/client";
 import { audit } from "@/lib/server/audit";
 import { db } from "@/lib/server/db";
+import { filesFor } from "@/lib/server/files";
 import { ACTIVE_STATUSES } from "@/lib/server/jobs";
 import { notify } from "@/lib/server/notifications";
-import { clientFor, isGone, messageOf } from "@/lib/server/storage";
+import { messageOf } from "@/lib/server/storage";
 
 /**
  * How long backups are kept (docs/plan.md, step 6). A policy keeps its
@@ -114,7 +114,7 @@ export async function applyRetention(policyId: string, now = new Date()): Promis
   const verified = await db.artifact.findMany({
     where: { policyId, status: "VERIFIED" },
     orderBy: { createdAt: "desc" },
-    select: { id: true, createdAt: true, objectKey: true, versionId: true, size: true, storageId: true, ...inUse },
+    select: { id: true, createdAt: true, objectKey: true, versionId: true, uploadId: true, size: true, storageId: true, ...inUse },
   });
   const expired = expiredIds(policy, verified, now);
   const doomed = verified.filter((row) => expired.has(row.id) && row.restores.length === 0);
@@ -129,41 +129,32 @@ export async function applyRetention(policyId: string, now = new Date()): Promis
       if (other) storages.set(id, other);
     }
   }
-  const clients = new Map([...storages].map(([id, storage]) => [id, clientFor(storage)]));
+  const opened = new Map([...storages].map(([id, storage]) => [id, filesFor(storage)]));
 
   try {
     for (const [index, row] of doomed.entries()) {
       const storage = storages.get(row.storageId);
-      const s3 = clients.get(row.storageId);
-      if (!storage || !s3) continue;
+      const files = opened.get(row.storageId);
+      if (!storage || !files) continue;
       try {
-        await s3.send(
-          new DeleteObjectCommand({ Bucket: storage.bucket, Key: row.objectKey, VersionId: row.versionId ?? undefined }),
-        );
+        await files.remove(row);
       } catch (error) {
-        // Already gone is what we wanted; anything else stops the clean-up.
-        let problem = error;
-        const gone = await isGone(s3, storage.bucket, error).catch((bucketProblem) => {
-          problem = bucketProblem;
-          return false;
-        });
-        if (!gone) {
-          result.failed = doomed.length - index;
-          result.error = messageOf(problem);
-          await notify(
-            "STORAGE_ERROR",
-            {
-              storageId: storage.id,
-              storageName: storage.name,
-              bucket: storage.bucket,
-              problem: "delete",
-              error: result.error,
-              at: new Date().toISOString(),
-            },
-            `storage:${storage.id}:delete`,
-          );
-          break;
-        }
+        // Already gone is what we wanted, and no error; anything else stops the clean-up.
+        result.failed = doomed.length - index;
+        result.error = messageOf(error);
+        await notify(
+          "STORAGE_ERROR",
+          {
+            storageId: storage.id,
+            storageName: storage.name,
+            bucket: storage.bucket,
+            problem: "delete",
+            error: result.error,
+            at: new Date().toISOString(),
+          },
+          `storage:${storage.id}:delete`,
+        );
+        break;
       }
       const marked = await db.artifact.updateMany({
         where: { id: row.id, status: "VERIFIED" },
@@ -175,7 +166,7 @@ export async function applyRetention(policyId: string, now = new Date()): Promis
       }
     }
   } finally {
-    for (const s3 of clients.values()) s3.destroy();
+    for (const files of opened.values()) files.close();
   }
   return result;
 }

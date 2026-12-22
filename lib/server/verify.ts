@@ -1,9 +1,9 @@
-import { HeadObjectCommand, type S3Client } from "@aws-sdk/client-s3";
 import type { Prisma, StorageConnection } from "@/lib/generated/prisma/client";
 import { db } from "@/lib/server/db";
+import { filesFor, type StorageFiles } from "@/lib/server/files";
 import { logJob } from "@/lib/server/jobs";
 import { notify } from "@/lib/server/notifications";
-import { clientFor, isGone, messageOf, testStorage } from "@/lib/server/storage";
+import { messageOf, testStorage } from "@/lib/server/storage";
 
 /**
  * Backups stay checked after upload. Every verified backup is looked up in
@@ -25,7 +25,9 @@ type Row = {
   jobId: string | null;
   objectKey: string;
   versionId: string | null;
+  uploadId: string | null;
   size: bigint;
+  sha256: string;
   status: string;
   storageId: string;
   policy: { name: string };
@@ -36,7 +38,9 @@ const rowSelect = {
   jobId: true,
   objectKey: true,
   versionId: true,
+  uploadId: true,
   size: true,
+  sha256: true,
   status: true,
   storageId: true,
   policy: { select: { name: true } },
@@ -45,18 +49,13 @@ const rowSelect = {
 type Outcome = "ok" | "missing" | { error: string };
 
 /** Is this exact backup still in storage, at the size it was uploaded? */
-async function lookUp(s3: S3Client, bucket: string, row: Row): Promise<Outcome> {
+async function lookUp(files: StorageFiles, row: Row): Promise<Outcome> {
   try {
-    const head = await s3.send(
-      new HeadObjectCommand({ Bucket: bucket, Key: row.objectKey, VersionId: row.versionId ?? undefined }),
-    );
-    return head.ContentLength === Number(row.size) ? "ok" : "missing";
+    const seen = await files.look(row);
+    const same = seen && seen.size === Number(row.size) && (!seen.sha256 || seen.sha256 === row.sha256);
+    return same ? "ok" : "missing";
   } catch (error) {
-    try {
-      return (await isGone(s3, bucket, error)) ? "missing" : { error: messageOf(error) };
-    } catch (problem) {
-      return { error: messageOf(problem) };
-    }
+    return { error: messageOf(error) };
   }
 }
 
@@ -75,11 +74,11 @@ async function check(rows: Row[], now: Date): Promise<CheckReport> {
   for (const [storageId, list] of byStorage) {
     const storage = await db.storageConnection.findUnique({ where: { id: storageId } });
     if (!storage) continue;
-    const s3 = clientFor(storage);
+    const files = filesFor(storage);
     const lost: Row[] = [];
     try {
       for (const row of list) {
-        const outcome = await lookUp(s3, storage.bucket, row);
+        const outcome = await lookUp(files, row);
         if (typeof outcome === "object") {
           report.error = outcome.error;
           await storageFailed(storage, outcome.error);
@@ -115,7 +114,7 @@ async function check(rows: Row[], now: Date): Promise<CheckReport> {
         }
       }
     } finally {
-      s3.destroy();
+      files.close();
     }
     if (lost.length > 0) {
       await notify(

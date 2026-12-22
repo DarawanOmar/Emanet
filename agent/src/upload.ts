@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import type { UploadResponse } from "../../lib/agent-protocol";
 import { setting } from "./config";
 import { errorMessage } from "./log";
-import type { Reporter } from "./reporter";
+import { SetupError, type Reporter } from "./reporter";
 import { appRefused, FIRST_TRY_WINDOW_MS, passing, pause, pauseFor, REFUSED_ATTEMPTS, RefusedError, RETRY_WINDOW_MS, worthLogging } from "./retry";
 
 const CONCURRENCY = Math.max(1, Math.min(8, Number(setting("UPLOAD_CONCURRENCY")) || 3));
@@ -16,21 +16,23 @@ const RENEW_AFTER_MS = 11 * 60 * 60_000;
 const MIN_ATTEMPTS = 5;
 const CHUNK = 256 * 1024;
 
-type Answer = { status: number; etag: string | undefined; text: string };
+type Answer = { status: number; etag: string | undefined; range: string | undefined; text: string };
+
+const brief = (text: string) => text.replace(/\s+/g, " ").slice(0, 300);
 
 function* slices(body: Buffer) {
   for (let at = 0; at < body.length; at += CHUNK) yield body.subarray(at, at + CHUNK);
 }
 
 /**
- * PUTs one part. Not fetch(): that gives up when the whole part hasn't been
+ * PUTs one part (or, for Google Drive, one piece). Not fetch(): that gives up when the whole part hasn't been
  * sent and answered within 5 minutes, which a slow line can't always manage.
  * Here only silence ends the request, however long the part takes.
  */
-function putPart(url: string, body: Buffer, md5: string, signal: AbortSignal): Promise<Answer> {
+function put(url: string, body: Buffer, headers: Record<string, string>, signal: AbortSignal): Promise<Answer> {
   return new Promise((resolve, reject) => {
     const send = url.startsWith("https:") ? https.request : http.request;
-    const request = send(url, { method: "PUT", headers: { "Content-MD5": md5, "Content-Length": body.length }, signal });
+    const request = send(url, { method: "PUT", headers: { ...headers, "Content-Length": body.length }, signal });
     request.setTimeout(IDLE_MS, () => request.destroy(new Error(`no data moved for ${IDLE_MS / 60_000} min`)));
     request.on("error", reject);
     request.on("response", (response) => {
@@ -40,7 +42,7 @@ function putPart(url: string, body: Buffer, md5: string, signal: AbortSignal): P
         if (text.length < 2000) text += chunk;
       });
       const answer = () => {
-        resolve({ status: response.statusCode ?? 0, etag: response.headers.etag, text: text.slice(0, 300) });
+        resolve({ status: response.statusCode ?? 0, etag: response.headers.etag, range: response.headers.range as string | undefined, text: text.slice(0, 2000) });
         // Refused before the whole part was sent: don't send the rest.
         if (!request.writableFinished) request.destroy();
       };
@@ -113,7 +115,7 @@ export async function uploadParts(options: {
         if (Date.now() - signedAt > RENEW_AFTER_MS) await renew();
         const url = urls[index]?.url;
         if (!url) throw new RefusedError(`The app sent no URL for part ${index + 1}.`);
-        const answer = await putPart(url, body, md5s[index], stop.signal);
+        const answer = await put(url, body, { "Content-MD5": md5s[index] }, stop.signal);
         if (answer.status >= 200 && answer.status < 300) {
           if (!answer.etag) throw new RefusedError("storage answered without an ETag");
           etags[index] = answer.etag;
@@ -127,7 +129,7 @@ export async function uploadParts(options: {
         if (answer.status === 400 && /BadDigest|InvalidDigest/i.test(answer.text)) {
           throw new RefusedError(`storage says part ${index + 1} arrived damaged (checksum mismatch)`);
         }
-        const message = `HTTP ${answer.status} ${answer.text.replace(/\s+/g, " ")}`;
+        const message = `HTTP ${answer.status} ${brief(answer.text)}`;
         throw passing(answer.status) ? new Error(message) : new RefusedError(message);
       } catch (error) {
         if (stop.signal.aborted) throw stop.signal.reason;
@@ -167,4 +169,95 @@ export async function uploadParts(options: {
     await handle.close();
   }
   return etags.map((etag, index) => ({ partNumber: index + 1, etag }));
+}
+
+/**
+ * Sends the file to a Google Drive upload session, one piece after the other
+ * (Drive takes no parallel parts). Drive says after each piece how far it
+ * got; after any trouble it is asked, and the upload goes on from there. The
+ * app checks the SHA-256 of the whole file afterwards.
+ */
+export async function uploadResumable(options: {
+  file: string;
+  size: number;
+  /** A multiple of 256 KiB, as Drive wants its pieces. */
+  pieceSize: number;
+  url: string;
+  renew: () => Promise<UploadResponse>;
+  reporter: Reporter;
+}) {
+  const { file, size, pieceSize, reporter } = options;
+  const { signal } = reporter;
+  let { url } = options;
+  let offset = 0;
+  /** Whether `offset` is what Drive last said, or has to be asked for. */
+  let sure = true;
+  /** The furthest it got: a session that always starts over isn't progress. */
+  let furthest = 0;
+  let lastProgress = Date.now();
+  let refusals = 0;
+  const handle = await open(file, "r");
+  reporter.progress(0, size);
+
+  try {
+    for (let attempt = 1; ; attempt++) {
+      if (signal.aborted) throw signal.reason;
+      try {
+        let body = Buffer.alloc(0);
+        let range = `bytes */${size}`;
+        if (sure) {
+          body = Buffer.allocUnsafe(Math.min(pieceSize, size - offset));
+          const { bytesRead } = await handle.read(body, 0, body.length, offset);
+          if (bytesRead !== body.length) throw new RefusedError(`could not read the backup file at byte ${offset}`);
+          range = `bytes ${offset}-${offset + body.length - 1}/${size}`;
+        }
+        const answer = await put(url, body, { "Content-Range": range }, signal);
+        if (answer.status >= 200 && answer.status < 300) {
+          reporter.progress(size, size);
+          return;
+        }
+        if (answer.status === 308) {
+          const sent = sure;
+          const last = /^bytes=0-(\d+)$/.exec(answer.range ?? "")?.[1];
+          offset = last === undefined ? 0 : Number(last) + 1;
+          sure = offset < size;
+          if (offset > furthest) {
+            furthest = offset;
+            lastProgress = Date.now();
+            refusals = 0;
+            attempt = 0;
+          } else if (sent) {
+            throw new Error(`Google Drive kept nothing of the last piece (it has ${offset} bytes)`);
+          } else if (!sure) {
+            throw new Error("Google Drive has every byte, but hasn't finished the file yet");
+          }
+          reporter.progress(offset, size);
+          continue;
+        }
+        if (/storageQuotaExceeded/.test(answer.text)) {
+          // Trying again won't make room.
+          throw new SetupError("The Google Drive is full. Free some space (Gmail and Google Photos share it), or keep fewer backups.");
+        }
+        const message = `Google Drive answered HTTP ${answer.status} ${brief(answer.text)}`;
+        if (passing(answer.status) || /rateLimitExceeded/i.test(answer.text)) throw new Error(message);
+        // The session is gone: the app opens another for the same file.
+        const fresh = await options.renew();
+        if (!fresh.resumable) throw new RefusedError("the app sent no upload address");
+        url = fresh.resumable.url;
+        throw new RefusedError(message);
+      } catch (error) {
+        if (signal.aborted) throw signal.reason;
+        if (appRefused(error) || error instanceof SetupError) throw error;
+        sure = false;
+        if (error instanceof RefusedError) refusals++;
+        const patience = furthest > 0 ? RETRY_WINDOW_MS : FIRST_TRY_WINDOW_MS;
+        const outage = attempt >= MIN_ATTEMPTS && Date.now() - lastProgress > patience;
+        if (refusals >= REFUSED_ATTEMPTS || outage) throw new Error(`Upload failed at byte ${offset}: ${errorMessage(error)}`);
+        if (worthLogging(attempt)) reporter.log("WARN", `Upload: ${errorMessage(error)}; going on from where it got to`);
+        await pause(pauseFor(attempt), signal);
+      }
+    }
+  } finally {
+    await handle.close();
+  }
 }

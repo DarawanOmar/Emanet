@@ -10,9 +10,10 @@ import {
 } from "@/lib/agent-protocol";
 import type { ErrorKey } from "@/lib/action-types";
 import { insideFolder, isProtectedFolder } from "@/lib/protected-folders";
-import type { RestoreMode, SourceType, StorageConnection } from "@/lib/generated/prisma/client";
+import type { Artifact, RestoreMode, SourceType, StorageConnection } from "@/lib/generated/prisma/client";
 import { openSecret, sealSecret } from "@/lib/server/crypto";
 import { db } from "@/lib/server/db";
+import { fileLink } from "@/lib/server/file-links";
 import { ACTIVE_STATUSES, logJob, notifyRestore, type JobFailure } from "@/lib/server/jobs";
 import { DB_NAME, DEFAULT_PORT } from "@/lib/server/policies";
 import { artifactSourceSelect, sourceOfArtifact, type BackupSource } from "@/lib/server/source";
@@ -177,12 +178,15 @@ export async function enqueueRestore(raw: RestoreInput, requestedById: string): 
   return { ok: true, jobId: queued, policyName: policy.name };
 }
 
-function presign(storage: StorageConnection, key: string, versionId: string | null, seconds: number, filename?: string) {
+/** A link to the backup file: straight from the bucket, or through the app for Google Drive. */
+async function linkTo(artifact: Pick<Artifact, "id" | "objectKey" | "versionId"> & { storage: StorageConnection }, seconds: number, filename?: string) {
+  const { storage } = artifact;
+  if (storage.provider === "GDRIVE") return fileLink(artifact.id, seconds, filename);
   const s3 = clientFor(storage);
   const command = new GetObjectCommand({
     Bucket: storage.bucket,
-    Key: key,
-    VersionId: versionId ?? undefined,
+    Key: artifact.objectKey,
+    VersionId: artifact.versionId ?? undefined,
     ...(filename ? { ResponseContentDisposition: `attachment; filename="${filename}"` } : {}),
   });
   return getSignedUrl(s3, command, { expiresIn: seconds }).finally(() => s3.destroy());
@@ -265,7 +269,7 @@ export async function restoreSpecFor(jobId: string): Promise<RestoreJobSpec> {
       createdAt: artifact.createdAt.toISOString(),
     },
     download: {
-      url: await presign(artifact.storage, artifact.objectKey, artifact.versionId, AGENT_LINK_SECONDS),
+      url: await linkTo(artifact, AGENT_LINK_SECONDS),
       expiresAt: new Date(Date.now() + AGENT_LINK_SECONDS * 1000).toISOString(),
     },
     encryption: artifact.encrypted && p.passphraseEnc ? { passphrase: openSecret(p.passphraseEnc) } : null,
@@ -293,7 +297,7 @@ export async function freshDownload(serverId: string, jobId: string): Promise<({
   if (!artifact || artifact.status !== "VERIFIED") return refuse(409, "backupUnavailable", "The backup is no longer available.");
   return {
     ok: true,
-    url: await presign(artifact.storage, artifact.objectKey, artifact.versionId, AGENT_LINK_SECONDS),
+    url: await linkTo(artifact, AGENT_LINK_SECONDS),
     expiresAt: new Date(Date.now() + AGENT_LINK_SECONDS * 1000).toISOString(),
   };
 }
@@ -347,20 +351,14 @@ function fileNameFor(objectKey: string, prefix: string) {
   return rest.split("/").filter(Boolean).join("-").replace(/[^A-Za-z0-9._-]/g, "_");
 }
 
-/** A short-lived link the browser downloads the file from, straight from storage. */
+/** A short-lived link the browser downloads the file from. */
 export async function browserDownload(artifactId: string) {
   const artifact = await db.artifact.findUnique({
     where: { id: artifactId },
     include: { storage: true, policy: { select: { id: true, name: true } } },
   });
   if (!artifact || artifact.status !== "VERIFIED") return null;
-  const url = await presign(
-    artifact.storage,
-    artifact.objectKey,
-    artifact.versionId,
-    BROWSER_LINK_SECONDS,
-    fileNameFor(artifact.objectKey, artifact.storage.prefix),
-  );
+  const url = await linkTo(artifact, BROWSER_LINK_SECONDS, fileNameFor(artifact.objectKey, artifact.storage.prefix));
   return { url, policy: artifact.policy };
 }
 

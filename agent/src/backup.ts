@@ -11,6 +11,7 @@ import {
   partSizeFor,
   type BackupJobSpec,
   type BackupSource,
+  type CompleteRequest,
   type CompleteResponse,
   type Stage,
   type UploadRequest,
@@ -24,7 +25,7 @@ import { FIRST_TRY_WINDOW_MS, RETRY_WINDOW_MS } from "./retry";
 import { freeBytes, watchDisk } from "./system";
 import { dumpArgs as pgDumpArgs, majorOf, pgDumpFor, pgEnv, pgHint, pgQuery, psqlTool, withHint, writePgPass } from "./postgres";
 import { dumpArgs, dumpTool, setupProblem, tarTool, writeLogin } from "./tools";
-import { uploadParts } from "./upload";
+import { uploadParts, uploadResumable } from "./upload";
 
 /** The agent is shutting down (service stop or restart) in the middle of a run. */
 export class StoppedError extends Error {
@@ -291,7 +292,10 @@ export async function runBackup(api: Api, job: BackupJobSpec, workDir: string, r
       api.post<UploadResponse>(`/jobs/${job.id}/upload`, request, { retries: 3, patienceMs });
     const upload = await askForUpload(FIRST_TRY_WINDOW_MS);
     const uploadStarted = Date.now();
-    const parts = await uploadParts({ file, size: created.size, partSize, md5s, upload, renew: () => askForUpload(RETRY_WINDOW_MS), reporter });
+    const renew = () => askForUpload(RETRY_WINDOW_MS);
+    let parts: CompleteRequest["parts"] = [];
+    if (upload.resumable) await uploadResumable({ file, size: created.size, pieceSize: partSize, url: upload.resumable.url, renew, reporter });
+    else parts = await uploadParts({ file, size: created.size, partSize, md5s, upload, renew, reporter });
     const seconds = Math.max(1, (Date.now() - uploadStarted) / 1000);
     reporter.log("INFO", `Uploaded ${bytes(created.size)} in ${Math.round(seconds)} s (${bytes(created.size / seconds)}/s).`);
 

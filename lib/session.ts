@@ -1,7 +1,7 @@
 import "server-only";
 import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
-import { PENDING_COOKIE, SESSION_COOKIE } from "@/lib/cookies";
+import { GOOGLE_COOKIE, PENDING_COOKIE, SESSION_COOKIE } from "@/lib/cookies";
 
 /** Two weeks: this app can delete backups, so sessions are short. */
 const MAX_AGE = 60 * 60 * 24 * 14;
@@ -81,4 +81,39 @@ export async function readPendingSignIn(): Promise<{ userId: string; version: nu
 
 export async function clearPendingSignIn() {
   (await cookies()).delete(PENDING_COOKIE);
+}
+
+/** How long the owner may take on Google's pages. */
+const GOOGLE_SECONDS = 10 * 60;
+
+/**
+ * Before the owner goes to Google to connect a Drive: a cookie that names the
+ * storage, and the `state` Google sends back. Only an answer with that state,
+ * in the browser that asked, is taken.
+ */
+export async function createGoogleSignIn(storageId: string, locale: string): Promise<string> {
+  const state = crypto.randomUUID();
+  const token = await new SignJWT({ state, locale, purpose: "google" })
+    .setProtectedHeader({ alg: "HS256" })
+    .setSubject(storageId)
+    .setIssuedAt()
+    .setExpirationTime(`${GOOGLE_SECONDS}s`)
+    .sign(secret());
+  (await cookies()).set(GOOGLE_COOKIE, token, { ...cookieOptions, maxAge: GOOGLE_SECONDS });
+  return state;
+}
+
+/** Reads that cookie once: it is gone afterwards. */
+export async function takeGoogleSignIn(): Promise<{ storageId: string; state: string; locale: string } | null> {
+  const jar = await cookies();
+  const token = jar.get(GOOGLE_COOKIE)?.value;
+  if (!token) return null;
+  jar.delete(GOOGLE_COOKIE);
+  try {
+    const { payload } = await jwtVerify(token, secret(), { algorithms: ["HS256"] });
+    if (payload.purpose !== "google" || !payload.sub || typeof payload.state !== "string" || typeof payload.locale !== "string") return null;
+    return { storageId: payload.sub, state: payload.state, locale: payload.locale };
+  } catch {
+    return null;
+  }
 }

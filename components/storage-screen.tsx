@@ -1,17 +1,19 @@
 "use client";
 
-import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { HardDrive, Pencil, Plus, PlugZap, Trash2 } from "lucide-react";
+import { HardDrive, Link2, Pencil, Plus, PlugZap, Trash2 } from "lucide-react";
 import type { StorageProvider, StorageStatus } from "@/lib/generated/prisma/enums";
-import { deleteStorageAction, saveStorageAction, testStorageAction } from "@/lib/actions/storage";
+import type { DriveResult } from "@/lib/drive-results";
+import { connectDriveAction, deleteStorageAction, saveStorageAction, testStorageAction } from "@/lib/actions/storage";
 import { fmt } from "@/lib/i18n/config";
 import { useI18n } from "@/lib/i18n/client";
 import { errorText, haptic, run } from "@/components/app-events";
 import { ConfirmSheet } from "@/components/confirm-sheet";
 import { Field } from "@/components/field";
-import { Segmented, SwitchRow } from "@/components/form";
+import { CodeBlock, Segmented, SwitchRow } from "@/components/form";
 import { CardFacts, CardGrid, CardTitle, Pill, type Tone } from "@/components/parts";
 import { Sheet } from "@/components/sheet";
 import { Button, Card, EmptyState, PageHeader } from "@/components/ui";
@@ -26,6 +28,8 @@ export type StorageView = {
   prefix: string;
   forcePathStyle: boolean;
   accessKeyId: string;
+  /** GDRIVE: whose Drive it is; null until connected. */
+  driveEmail: string | null;
   status: StorageStatus;
   /** "Checked 5 min ago", made on the server. */
   checkedText: string | null;
@@ -45,7 +49,7 @@ type FormValues = {
   secretKey: string;
 };
 
-const PROVIDERS: StorageProvider[] = ["B2", "S3", "R2", "OTHER"];
+const PROVIDERS: StorageProvider[] = ["B2", "S3", "R2", "GDRIVE", "OTHER"];
 const STATUS_TONE: Record<StorageStatus, Tone> = { UNTESTED: "neutral", OK: "pos", FAILED: "neg" };
 
 const EMPTY: FormValues = {
@@ -60,6 +64,8 @@ const EMPTY: FormValues = {
   secretKey: "",
 };
 
+const DRIVE_FOLDER = "Emanet backups";
+
 /** The endpoint a provider uses for a region, when it can be worked out. */
 function endpointFor(provider: StorageProvider, region: string) {
   const r = region.trim();
@@ -69,8 +75,36 @@ function endpointFor(provider: StorageProvider, region: string) {
   return "";
 }
 
-export function StorageScreen({ rows }: { rows: StorageView[] }) {
+/** Leaves for Google's sign-in page; it comes back to this screen with ?drive=… */
+function useConnectDrive() {
+  const { t, locale } = useI18n();
+  return async (id: string) => {
+    const result = await run(() => connectDriveAction(id, locale));
+    if (result.ok) window.location.assign(result.data.url);
+    else toast.error(errorText(t, result));
+    return result.ok;
+  };
+}
+
+export function StorageScreen({
+  rows,
+  redirectUri,
+  driveResult,
+}: {
+  rows: StorageView[];
+  redirectUri: string;
+  /** How the sign-in at Google ended, right after it. */
+  driveResult: DriveResult | null;
+}) {
   const { t } = useI18n();
+  const router = useRouter();
+  const pathname = usePathname();
+  useEffect(() => {
+    if (!driveResult) return;
+    const show = driveResult === "connected" ? toast.success : toast.error;
+    show(t.storage.driveResults[driveResult], { id: "drive-result", duration: driveResult === "connected" ? 6000 : 15_000 });
+    router.replace(pathname);
+  }, [driveResult, pathname, router, t]);
   const [editing, setEditing] = useState<StorageView | "new" | null>(null);
 
   const addButton = (
@@ -97,6 +131,7 @@ export function StorageScreen({ rows }: { rows: StorageView[] }) {
       <StorageSheet
         key={editing === null ? "closed" : editing === "new" ? "new" : editing.id}
         editing={editing}
+        redirectUri={redirectUri}
         onClose={() => setEditing(null)}
       />
     </>
@@ -108,6 +143,9 @@ function StorageCard({ row, onEdit }: { row: StorageView; onEdit: () => void }) 
   const router = useRouter();
   const [testing, setTesting] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const connectDrive = useConnectDrive();
+  const drive = row.provider === "GDRIVE";
 
   return (
     <Card className="flex flex-col">
@@ -119,7 +157,7 @@ function StorageCard({ row, onEdit }: { row: StorageView; onEdit: () => void }) 
       <CardFacts
         items={[
           {
-            label: t.storage.bucket,
+            label: drive ? t.storage.folder : t.storage.bucket,
             value: (
               <bdi className="code">
                 {row.bucket}
@@ -127,7 +165,9 @@ function StorageCard({ row, onEdit }: { row: StorageView; onEdit: () => void }) 
               </bdi>
             ),
           },
-          { label: t.storage.endpoint, value: <bdi className="code text-ink-2">{row.endpoint}</bdi> },
+          drive
+            ? { label: t.storage.driveAccount, value: row.driveEmail ? <bdi>{row.driveEmail}</bdi> : t.storage.notConnected }
+            : { label: t.storage.endpoint, value: <bdi className="code text-ink-2">{row.endpoint}</bdi> },
         ]}
       />
 
@@ -142,6 +182,19 @@ function StorageCard({ row, onEdit }: { row: StorageView; onEdit: () => void }) 
 
       {/* Pinned to the bottom, so cards side by side line their buttons up. */}
       <div className="mt-auto flex flex-wrap gap-2 pt-4">
+        {drive && (!row.driveEmail || row.status === "FAILED") && (
+          <Button
+            size="sm"
+            loading={connecting}
+            onClick={async () => {
+              setConnecting(true);
+              if (!(await connectDrive(row.id))) setConnecting(false);
+            }}
+          >
+            <Link2 aria-hidden className="size-4" />
+            {row.driveEmail ? t.storage.reconnect : t.storage.connectDrive}
+          </Button>
+        )}
         <Button
           variant="soft"
           size="sm"
@@ -189,8 +242,17 @@ function StorageCard({ row, onEdit }: { row: StorageView; onEdit: () => void }) 
   );
 }
 
-function StorageSheet({ editing, onClose }: { editing: StorageView | "new" | null; onClose: () => void }) {
-  const { t } = useI18n();
+function StorageSheet({
+  editing,
+  redirectUri,
+  onClose,
+}: {
+  editing: StorageView | "new" | null;
+  redirectUri: string;
+  onClose: () => void;
+}) {
+  const { t, locale } = useI18n();
+  const connectDrive = useConnectDrive();
   const router = useRouter();
   const existing = editing && editing !== "new" ? editing : null;
   const [values, setValues] = useState<FormValues>(
@@ -201,6 +263,10 @@ function StorageSheet({ editing, onClose }: { editing: StorageView | "new" | nul
   const [error, setError] = useState<{ field?: string; message: string } | null>(null);
   const [pending, setPending] = useState(false);
 
+  const drive = values.provider === "GDRIVE";
+  // A bucket never turns into a Drive, or a Drive into a bucket: their backups would be lost from sight.
+  const providers = existing ? PROVIDERS.filter((p) => (p === "GDRIVE") === (existing.provider === "GDRIVE")) : PROVIDERS;
+
   const set = <K extends keyof FormValues>(key: K, value: FormValues[K]) =>
     setValues((current) => {
       const next = { ...current, [key]: value };
@@ -208,14 +274,23 @@ function StorageSheet({ editing, onClose }: { editing: StorageView | "new" | nul
         next.endpoint = endpointFor(next.provider, next.region);
       }
       if (key === "provider" && value === "R2" && !current.region) next.region = "auto";
+      if (key === "provider" && value === "GDRIVE" && !current.bucket) next.bucket = DRIVE_FOLDER;
+      if (key === "provider" && current.provider === "GDRIVE" && current.bucket === DRIVE_FOLDER) next.bucket = "";
       return next;
     });
   const errorFor = (field: string) => (error?.field === field ? error.message : undefined);
+
+  /** Saving goes on to Google: not signed in yet, or with another client. */
+  const connects = drive && (!existing?.driveEmail || existing.accessKeyId !== values.accessKeyId.trim());
 
   const save = async () => {
     setPending(true);
     setError(null);
     const result = await run(() => saveStorageAction(existing?.id ?? null, values));
+    // A Drive is of use only once Google was asked: go there straight away.
+    if (result.ok && connects) {
+      if (await connectDrive(result.data.id)) return;
+    }
     setPending(false);
     if (!result.ok) {
       setError({ field: result.field, message: errorText(t, result) });
@@ -232,7 +307,7 @@ function StorageSheet({ editing, onClose }: { editing: StorageView | "new" | nul
       open={editing !== null}
       onOpenChange={(open) => !open && onClose()}
       title={existing ? t.storage.editTitle : t.storage.newTitle}
-      description={t.storage.keysNote}
+      description={drive ? t.storage.driveNote : t.storage.keysNote}
       footer={
         <>
           {error && !error.field && (
@@ -241,7 +316,7 @@ function StorageSheet({ editing, onClose }: { editing: StorageView | "new" | nul
             </p>
           )}
           <Button size="lg" block loading={pending} onClick={save}>
-            {t.common.save}
+            {connects ? t.storage.saveConnect : t.common.save}
           </Button>
         </>
       }
@@ -265,56 +340,81 @@ function StorageSheet({ editing, onClose }: { editing: StorageView | "new" | nul
           label={t.storage.provider}
           value={values.provider}
           columns={2}
-          options={PROVIDERS.map((p) => ({ value: p, label: t.storage.providers[p] }))}
+          options={providers.map((p) => ({ value: p, label: t.storage.providers[p] }))}
           onChange={(p) => set("provider", p)}
         />
+        {values.provider === "GDRIVE" ? (
+          <>
+            <Field
+              label={t.storage.folder}
+              hint={t.storage.folderHint}
+              value={values.bucket}
+              onChange={(e) => set("bucket", e.target.value)}
+              error={errorFor("bucket")}
+            />
+            <div>
+              <p className="mb-1.5 px-1 text-sm font-medium text-ink-2">{t.storage.redirectUri}</p>
+              <CodeBlock value={redirectUri} label={t.storage.redirectUri} />
+              <p className="mt-1.5 px-1 text-sm text-ink-3">{t.storage.redirectHint}</p>
+              <Link
+                href={`/${locale}/settings/guides/drive`}
+                className="mt-1.5 inline-block px-1 text-sm font-semibold underline decoration-gold decoration-2 underline-offset-4"
+              >
+                {t.storage.driveGuide}
+              </Link>
+            </div>
+          </>
+        ) : (
+          <>
+            <Field
+              label={t.storage.region}
+              ltr
+              autoCapitalize="none"
+              spellCheck={false}
+              hint={t.storage.regionHints[values.provider]}
+              value={values.region}
+              onChange={(e) => set("region", e.target.value)}
+              error={errorFor("region")}
+            />
+            <Field
+              label={t.storage.endpoint}
+              ltr
+              type="url"
+              inputMode="url"
+              autoCapitalize="none"
+              spellCheck={false}
+              hint={t.storage.endpointHints[values.provider]}
+              value={values.endpoint}
+              onChange={(e) => {
+                setEndpointTouched(true);
+                set("endpoint", e.target.value);
+              }}
+              error={errorFor("endpoint")}
+            />
+            <Field
+              label={t.storage.bucket}
+              ltr
+              autoCapitalize="none"
+              spellCheck={false}
+              value={values.bucket}
+              onChange={(e) => set("bucket", e.target.value)}
+              error={errorFor("bucket")}
+            />
+            <Field
+              label={t.storage.prefix}
+              ltr
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder="servers/"
+              hint={t.storage.prefixHint}
+              value={values.prefix}
+              onChange={(e) => set("prefix", e.target.value)}
+              error={errorFor("prefix")}
+            />
+          </>
+        )}
         <Field
-          label={t.storage.region}
-          ltr
-          autoCapitalize="none"
-          spellCheck={false}
-          hint={t.storage.regionHints[values.provider]}
-          value={values.region}
-          onChange={(e) => set("region", e.target.value)}
-          error={errorFor("region")}
-        />
-        <Field
-          label={t.storage.endpoint}
-          ltr
-          type="url"
-          inputMode="url"
-          autoCapitalize="none"
-          spellCheck={false}
-          hint={t.storage.endpointHints[values.provider]}
-          value={values.endpoint}
-          onChange={(e) => {
-            setEndpointTouched(true);
-            set("endpoint", e.target.value);
-          }}
-          error={errorFor("endpoint")}
-        />
-        <Field
-          label={t.storage.bucket}
-          ltr
-          autoCapitalize="none"
-          spellCheck={false}
-          value={values.bucket}
-          onChange={(e) => set("bucket", e.target.value)}
-          error={errorFor("bucket")}
-        />
-        <Field
-          label={t.storage.prefix}
-          ltr
-          autoCapitalize="none"
-          spellCheck={false}
-          placeholder="servers/"
-          hint={t.storage.prefixHint}
-          value={values.prefix}
-          onChange={(e) => set("prefix", e.target.value)}
-          error={errorFor("prefix")}
-        />
-        <Field
-          label={t.storage.accessKeyId}
+          label={drive ? t.storage.clientId : t.storage.accessKeyId}
           ltr
           autoCapitalize="none"
           autoComplete="off"
@@ -324,7 +424,7 @@ function StorageSheet({ editing, onClose }: { editing: StorageView | "new" | nul
           error={errorFor("accessKeyId")}
         />
         <Field
-          label={t.storage.secretKey}
+          label={drive ? t.storage.clientSecret : t.storage.secretKey}
           type="password"
           ltr
           autoComplete="new-password"
@@ -333,12 +433,14 @@ function StorageSheet({ editing, onClose }: { editing: StorageView | "new" | nul
           onChange={(e) => set("secretKey", e.target.value)}
           error={errorFor("secretKey")}
         />
-        <SwitchRow
-          label={t.storage.pathStyle}
-          hint={t.storage.pathStyleHint}
-          checked={values.forcePathStyle}
-          onChange={(checked) => set("forcePathStyle", checked)}
-        />
+        {!drive && (
+          <SwitchRow
+            label={t.storage.pathStyle}
+            hint={t.storage.pathStyleHint}
+            checked={values.forcePathStyle}
+            onChange={(checked) => set("forcePathStyle", checked)}
+          />
+        )}
         {/* Enter in a field submits. */}
         <button type="submit" hidden />
       </form>

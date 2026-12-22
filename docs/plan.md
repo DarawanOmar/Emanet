@@ -32,6 +32,7 @@ Worker process (scheduler, timeouts, ─────────┘
 retention, offline alerts, email)
 
 Agent ── presigned PUT/GET ──> B2 / S3 bucket   (backup data never passes through the app)
+Agent ── upload session ─────> Google Drive     (restores and downloads come back through the app)
 ```
 
 ### Agent protocol (`/api/agent/v1`, `Authorization: Bearer <agent token>`)
@@ -154,3 +155,12 @@ pnpm dev:bucket                 # creates the local bucket once
 pnpm dev                        # app on http://localhost:3100
 pnpm worker                     # scheduler and background jobs
 ```
+
+## Google Drive (2026-12-22)
+
+- **Two kinds of storage behind one interface**: `lib/server/files.ts` (`begin`, `targets`, `finish`, `look`, `remove`, `abort`) for S3 buckets and Google Drive. Drive's own calls are in `lib/server/drive.ts`.
+- **Sign-in**: the owner's own OAuth client (Settings → Guides → Google Drive) with the scope `drive.file`: only files Emanet made. The refresh token is sealed with `APP_ENCRYPTION_KEY`. `/api/google/callback` finishes it, bound to the browser by a signed 10-minute cookie.
+- **Upload**: the app opens a resumable session under a file id made beforehand (kept in `Artifact.versionId`) and hands the agent only the session's address. The agent (0.6.0 on) sends 16 MiB pieces in order, asks Drive how far it got after any trouble, and the app opens a new session if the old one is gone. The run counts only when Drive's SHA-256 of the whole file matches.
+- **Restore and download**: through the app (`/api/files/<token>`: signed, for one backup, runs out), because Drive has no presigned links and a Google token on a server could delete every backup.
+- **"Not found" isn't believed blindly**: Drive says it for files of another account too, so a file counts as gone only while the sign-in still opens the account the backups were written to. With backups stored, another account or client ID is refused.
+- **Tests**: `tests/fake-drive.ts` stands in for Google (`GOOGLE_TEST_URL`).

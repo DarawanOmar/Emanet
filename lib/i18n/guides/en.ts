@@ -237,6 +237,59 @@ const en = {
         secret: "**Secret Access Key**.",
       },
     },
+    drive: {
+      name: "Google Drive",
+      summary: "15 GB free with a Google account, no card. Good for small backups.",
+      intro:
+        "Emanet can keep backups in a folder of your own Google Drive. Google asks for a small one-time setup: a free project of yours that Emanet signs in through.",
+      free: {
+        amount: "15 GB, always",
+        card: "Not needed",
+        time: "10 minutes",
+        note: "The 15 GB are shared with Gmail and Google Photos, and a paid Google One or Workspace plan adds more. For large backups, or as your only copy, a bucket such as Backblaze B2 suits better: it's faster, and separate from your personal account.",
+      },
+      steps: {
+        project: {
+          title: "Create a project and turn on Google Drive",
+          points: [
+            "Open Google Cloud and sign in. In the project list at the top click **New project**, name it `Emanet` and click **Create**. Make sure it's the selected project.",
+            "Search for **Google Drive API** and open it.",
+            "Click **Enable**.",
+          ],
+        },
+        consent: {
+          title: "Set up the sign-in screen",
+          points: [
+            "Open **Google Auth Platform** and click **Get started**. Type `Emanet` as the app name and pick your email.",
+            "Under **Audience** choose **External**, add your email as the contact, agree to the policy and click **Create**.",
+            "Then open **Audience** in the sidebar and click **Publish app**, so it says **In production**.",
+          ],
+          warn: "Don't skip **Publish app**. While the app is in **Testing**, Google ends the sign-in after 7 days and your backups stop.",
+        },
+        client: {
+          title: "Create the client",
+          points: [
+            "Open **Clients** and click **Create client**.",
+            "As **Application type** choose **Web application**, and name it `Emanet`.",
+            "Under **Authorized redirect URIs** click **Add URI** and paste the address below, exactly as it is.",
+            "Click **Create**.",
+          ],
+          tip: "Google takes only `https://` addresses with a domain name (or `http://localhost`). An address that is only an IP doesn't work.",
+        },
+        keys: {
+          title: "Copy the client ID and secret",
+          points: ["**Client ID** ends in `.apps.googleusercontent.com`.", "**Client secret** starts with `GOCSPX-`."],
+          warn: "Google shows the secret only once. If it's lost, open the client and add a new secret.",
+        },
+      },
+      values: {
+        folder: "Any name. Emanet makes the folder itself.",
+        clientId: "**Client ID**.",
+        secret: "**Client secret**.",
+        after:
+          "Tap **{save}**, choose your Google account, and allow Emanet to see and manage the files it creates. If Google says it hasn't verified the app, that's your own project: click **Advanced**, then **Go to Emanet**.",
+      },
+    },
     other: {
       name: "Tigris",
       summary: "5 GB free for good, no card. Connects as Other S3.",

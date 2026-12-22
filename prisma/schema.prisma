@@ -19,6 +19,8 @@ enum StorageProvider {
   S3
   R2
   OTHER
+  /// Google Drive: not S3. Signs in with OAuth (lib/server/drive.ts).
+  GDRIVE
 }
 
 enum StorageStatus {
@@ -229,8 +231,11 @@ model AgentCredential {
   @@index([serverId])
 }
 
-/// An S3-compatible bucket (Backblaze B2 first). The secret key is encrypted with
-/// APP_ENCRYPTION_KEY and never leaves the app: agents get presigned URLs.
+/// An S3-compatible bucket, or a folder in Google Drive. The secrets are encrypted with
+/// APP_ENCRYPTION_KEY and never leave the app: agents get presigned URLs.
+///
+/// For GDRIVE, `bucket` is the folder's name, `accessKeyId` / `secretKeyEnc` are the
+/// OAuth client's ID and secret, and `endpoint`, `region` and `prefix` are empty.
 model StorageConnection {
   id             String          @id @default(cuid())
   name           String
@@ -243,6 +248,11 @@ model StorageConnection {
   forcePathStyle Boolean         @default(false)
   accessKeyId    String
   secretKeyEnc   String          @db.Text
+  /// GDRIVE: the refresh token (sealed), the backups' folder, and whose Drive it is. Empty until connected.
+  driveTokenEnc  String?         @db.Text
+  driveFolderId  String?
+  driveAccountId String?
+  driveEmail     String?
   status         StorageStatus   @default(UNTESTED)
   lastCheckedAt  DateTime?
   lastError      String?         @db.Text
@@ -394,8 +404,10 @@ model Artifact {
   source     Json?
   objectKey  String            @db.VarChar(1024)
   /// Multipart upload id until storage has put the parts together; aborted if the job fails.
-  uploadId   String?           @db.VarChar(1024)
+  /// GDRIVE: the upload session's address, sealed.
+  uploadId   String?           @db.Text
   /// Set by versioned buckets (B2 always): deleting this exact version frees the space.
+  /// GDRIVE: the file's id.
   versionId  String?           @db.VarChar(255)
   etag       String?
   size       BigInt

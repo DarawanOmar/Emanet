@@ -76,7 +76,8 @@ export function EmanetGuide({ appUrl }: { appUrl: string }) {
           <Tile kicker="The safe" title="The storage bucket">
             <p>
               It holds the backup files, in Backblaze B2, Amazon S3, Cloudflare R2 or another S3-compatible service.
-              Your data goes from your server to the bucket directly, never through the app.
+              Your data goes from your server to the bucket directly, never through the app. Google Drive works too: there,
+              backups also go up directly, and only restores and downloads come back through the app.
             </p>
           </Tile>
         </Grid>
@@ -817,7 +818,7 @@ export function EmanetGuide({ appUrl }: { appUrl: string }) {
           </Step>
           <Step n={4} title="Download" stage="TRANSFER">
             <p>
-              It downloads the file straight from the bucket. If the connection drops, it continues from where it
+              It downloads the file straight from the bucket (from Google Drive, through the app). If the connection drops, it continues from where it
               stopped instead of starting over. If the link expires, it asks the app for a new one.
             </p>
           </Step>

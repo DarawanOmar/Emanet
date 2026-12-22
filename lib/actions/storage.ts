@@ -13,6 +13,9 @@ import {
   type TestResult,
 } from "@/lib/server/storage";
 import { db } from "@/lib/server/db";
+import { consentUrl } from "@/lib/server/drive";
+import { isLocale } from "@/lib/i18n/config";
+import { createGoogleSignIn } from "@/lib/session";
 
 /** Creates (id null) or updates a storage connection. */
 export async function saveStorageAction(
@@ -23,8 +26,8 @@ export async function saveStorageAction(
   const checked = checkStorage(input, id !== null);
   if (!checked.ok) return fail(checked.error, checked.field);
 
-  if (id && !(await db.storageConnection.count({ where: { id } }))) return fail("notFound");
-  const storage = id ? await updateStorage(id, checked.data) : await createStorage(checked.data);
+  const storage = id ? await updateStorage(id, checked.data) : { ok: true as const, ...(await createStorage(checked.data)) };
+  if (!storage.ok) return fail(storage.error, storage.field);
   await audit({
     actor,
     ip,
@@ -34,6 +37,15 @@ export async function saveStorageAction(
   });
   refreshAll();
   return done({ id: storage.id });
+}
+
+/** Google's page where the owner lets this app into a Drive. It sends them back to /api/google/callback. */
+export async function connectDriveAction(id: string, locale: string): Promise<ActionResult<{ url: string }>> {
+  await owner();
+  const storage = await db.storageConnection.findUnique({ where: { id } });
+  if (!storage || storage.provider !== "GDRIVE") return fail("notFound");
+  const state = await createGoogleSignIn(id, isLocale(locale) ? locale : "en");
+  return done({ url: consentUrl(storage, state) });
 }
 
 export async function testStorageAction(id: string): Promise<ActionResult<TestResult>> {

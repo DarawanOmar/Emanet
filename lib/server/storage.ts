@@ -9,14 +9,16 @@ import type { StorageConnection, StorageProvider } from "@/lib/generated/prisma/
 import type { ErrorKey } from "@/lib/action-types";
 import { openSecret, sealSecret } from "@/lib/server/crypto";
 import { db } from "@/lib/server/db";
+import { DriveError, driveTest, storedFiles } from "@/lib/server/drive";
 
-export const PROVIDERS = ["B2", "S3", "R2", "OTHER"] as const satisfies readonly StorageProvider[];
+export const PROVIDERS = ["B2", "S3", "R2", "GDRIVE", "OTHER"] as const satisfies readonly StorageProvider[];
 
 export type StorageInput = {
   name: string;
   provider: StorageProvider;
   endpoint: string;
   region: string;
+  /** GDRIVE: the folder's name; the keys are the OAuth client's ID and secret. */
   bucket: string;
   prefix: string;
   forcePathStyle: boolean;
@@ -28,6 +30,7 @@ export type StorageInput = {
 export type Invalid = { ok: false; error: ErrorKey; field?: string };
 
 const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+const CLIENT_ID = /^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/;
 const PREFIX = /^[A-Za-z0-9._\-/]*$/;
 
 /** "backups" / "/backups/" / "" → "backups/" / "backups/" / "" */
@@ -50,6 +53,12 @@ export function checkStorage(raw: StorageInput, editing: boolean): { ok: true; d
   };
   if (data.name.length < 2 || data.name.length > 60) return { ok: false, error: "nameShort", field: "name" };
   if (!PROVIDERS.includes(data.provider)) return { ok: false, error: "generic", field: "provider" };
+  if (data.provider === "GDRIVE") {
+    if (!data.bucket || data.bucket.length > 100 || /[\0-\x1f/\\]/.test(data.bucket)) return { ok: false, error: "folderInvalid", field: "bucket" };
+    if (!CLIENT_ID.test(data.accessKeyId)) return { ok: false, error: "clientIdInvalid", field: "accessKeyId" };
+    if ((!editing && !data.secretKey) || data.secretKey.length > 512) return { ok: false, error: "clientSecretRequired", field: "secretKey" };
+    return { ok: true, data: { ...data, endpoint: "", region: "", prefix: "", forcePathStyle: false } };
+  }
   let url: URL | null = null;
   try {
     url = new URL(data.endpoint);
@@ -86,6 +95,7 @@ export const storagePublicSelect = {
   prefix: true,
   forcePathStyle: true,
   accessKeyId: true,
+  driveEmail: true,
   status: true,
   lastCheckedAt: true,
   lastError: true,
@@ -116,9 +126,21 @@ export function createStorage(data: StorageInput) {
   });
 }
 
-/** Changing where or how to connect makes the last test result meaningless. */
-export function updateStorage(id: string, data: StorageInput) {
-  return db.storageConnection.update({
+/**
+ * Changing where or how to connect makes the last test result meaningless.
+ * Backups stay readable: a bucket never becomes a Drive or the other way
+ * round, and a Google client that made files isn't swapped for another,
+ * which couldn't see them.
+ */
+export async function updateStorage(id: string, data: StorageInput): Promise<{ ok: true; id: string; name: string } | Invalid> {
+  const before = await db.storageConnection.findUnique({ where: { id } });
+  if (!before) return { ok: false, error: "notFound" };
+  const drive = data.provider === "GDRIVE";
+  if (drive !== (before.provider === "GDRIVE")) return { ok: false, error: "providerFixed", field: "provider" };
+  const newClient = drive && data.accessKeyId !== before.accessKeyId;
+  if (newClient && !data.secretKey) return { ok: false, error: "clientSecretRequired", field: "secretKey" };
+  if (newClient && (await storedFiles(id)) > 0) return { ok: false, error: "clientInUse", field: "accessKeyId" };
+  const storage = await db.storageConnection.update({
     where: { id },
     data: {
       name: data.name,
@@ -130,11 +152,15 @@ export function updateStorage(id: string, data: StorageInput) {
       forcePathStyle: data.forcePathStyle,
       accessKeyId: data.accessKeyId,
       ...(data.secretKey ? { secretKeyEnc: sealSecret(data.secretKey) } : {}),
+      // Backups already made are found by their id, whatever folder they're in.
+      ...(drive && data.bucket !== before.bucket ? { driveFolderId: null } : {}),
+      ...(newClient ? { driveTokenEnc: null, driveFolderId: null, driveAccountId: null, driveEmail: null } : {}),
       status: "UNTESTED",
       lastError: null,
     },
     select: { id: true, name: true },
   });
+  return { ok: true, ...storage };
 }
 
 /** Deleting is refused while a policy or a backup record still points at it. */
@@ -211,6 +237,7 @@ export type TestResult = { ok: true } | { ok: false; step: "bucket" | "write" | 
 
 /** An S3 error as one readable line: "NoSuchBucket: … (HTTP 404)". */
 export function messageOf(error: unknown) {
+  if (error instanceof DriveError) return `${error.name}: ${error.message}`.slice(0, 500);
   if (error && typeof error === "object") {
     const e = error as { name?: string; message?: string; $metadata?: { httpStatusCode?: number } };
     const status = e.$metadata?.httpStatusCode ? ` (HTTP ${e.$metadata.httpStatusCode})` : "";
@@ -257,28 +284,33 @@ export async function testStorage(id: string): Promise<TestResult | null> {
   const storage = await db.storageConnection.findUnique({ where: { id } });
   if (!storage) return null;
 
-  const s3 = clientFor(storage);
+  const drive = storage.provider === "GDRIVE";
+  const s3 = drive ? null : clientFor(storage);
   const key = `${storage.prefix}.emanet/connection-test-${Date.now()}.txt`;
   const body = `Emanet connection test ${new Date().toISOString()}`;
   let result: TestResult = { ok: true };
   let step: "bucket" | "write" | "read" | "delete" = "bucket";
 
   try {
-    await s3.send(new HeadBucketCommand({ Bucket: storage.bucket }));
-    step = "write";
-    const put = await s3.send(
-      new PutObjectCommand({ Bucket: storage.bucket, Key: key, Body: body, ContentType: "text/plain" }),
-    );
-    step = "read";
-    const got = await s3.send(new GetObjectCommand({ Bucket: storage.bucket, Key: key }));
-    const text = await got.Body?.transformToString();
-    if (text !== body) throw new Error("The file read back differs from the one written.");
-    step = "delete";
-    await s3.send(new DeleteObjectCommand({ Bucket: storage.bucket, Key: key, VersionId: put.VersionId }));
+    if (!s3) {
+      for await (const next of driveTest(storage, key.split("/").pop()!, body)) step = next;
+    } else {
+      await s3.send(new HeadBucketCommand({ Bucket: storage.bucket }));
+      step = "write";
+      const put = await s3.send(
+        new PutObjectCommand({ Bucket: storage.bucket, Key: key, Body: body, ContentType: "text/plain" }),
+      );
+      step = "read";
+      const got = await s3.send(new GetObjectCommand({ Bucket: storage.bucket, Key: key }));
+      const text = await got.Body?.transformToString();
+      if (text !== body) throw new Error("The file read back differs from the one written.");
+      step = "delete";
+      await s3.send(new DeleteObjectCommand({ Bucket: storage.bucket, Key: key, VersionId: put.VersionId }));
+    }
   } catch (error) {
     result = { ok: false, step, message: messageOf(error) };
   } finally {
-    s3.destroy();
+    s3?.destroy();
   }
 
   await db.storageConnection.update({

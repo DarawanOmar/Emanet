@@ -9,7 +9,7 @@ import { cx } from "@/components/ui";
  * Server-safe (no hooks).
  */
 
-export type Brand = "b2" | "aws" | "cf" | "tg";
+export type Brand = "b2" | "aws" | "cf" | "tg" | "gd";
 
 export function Shot({
   url,

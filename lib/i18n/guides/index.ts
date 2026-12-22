@@ -4,7 +4,7 @@ import ckb from "./ckb";
 import ar from "./ar";
 
 /** The guides, in the order Settings → Guides lists them. Matches the storage form's providers. */
-export const GUIDE_IDS = ["b2", "s3", "r2", "other"] as const;
+export const GUIDE_IDS = ["b2", "s3", "r2", "drive", "other"] as const;
 export type GuideId = (typeof GUIDE_IDS)[number];
 
 export function isGuideId(value: string): value is GuideId {

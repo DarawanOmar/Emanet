@@ -1,4 +1,4 @@
-import { POSTGRES_MIN_AGENT, versionAtLeast, type JobSpec } from "@/lib/agent-protocol";
+import { DRIVE_MIN_AGENT, POSTGRES_MIN_AGENT, versionAtLeast, type JobSpec } from "@/lib/agent-protocol";
 import { db } from "@/lib/server/db";
 import { backupSpecFor, finishFailed, logJob } from "@/lib/server/jobs";
 import { restoreSpecFor } from "@/lib/server/restore";
@@ -22,7 +22,7 @@ export async function claimJob(serverId: string): Promise<JobSpec | null> {
     const next = await db.job.findFirst({
       where: { serverId, status: "QUEUED", runAfter: { lte: now } },
       orderBy: [{ runAfter: "asc" }, { createdAt: "asc" }],
-      select: { id: true, kind: true, policy: { select: { sourceType: true } }, sourceArtifact: { select: { source: true } } },
+      select: { id: true, kind: true, policy: { select: { sourceType: true, storage: { select: { provider: true } } } }, sourceArtifact: { select: { source: true } } },
     });
     if (!next) return null;
     const won = await db.job.updateMany({
@@ -32,9 +32,16 @@ export async function claimJob(serverId: string): Promise<JobSpec | null> {
     if (won.count !== 1) continue;
     // An agent from before PostgreSQL support would take it for a folder: it's never handed one.
     const sourceType = savedSource(next.sourceArtifact?.source)?.type ?? next.policy.sourceType;
-    if (sourceType === "POSTGRES" && !versionAtLeast(server?.agentVersion, POSTGRES_MIN_AGENT)) {
+    const tooOldFor =
+      sourceType === "POSTGRES" && !versionAtLeast(server?.agentVersion, POSTGRES_MIN_AGENT)
+        ? { what: "handle PostgreSQL", min: POSTGRES_MIN_AGENT }
+        : // Only uploads differ: a restore from Drive is a plain download.
+          next.kind === "BACKUP" && next.policy.storage.provider === "GDRIVE" && !versionAtLeast(server?.agentVersion, DRIVE_MIN_AGENT)
+          ? { what: "upload to Google Drive", min: DRIVE_MIN_AGENT }
+          : null;
+    if (tooOldFor) {
       await finishFailed(next.id, {
-        error: `This server's agent (${server?.agentVersion ?? "unknown version"}) can't handle PostgreSQL; it needs ${POSTGRES_MIN_AGENT} or newer. With automatic updates on it updates itself within minutes when idle; otherwise run the install command again from the server's page.`,
+        error: `This server's agent (${server?.agentVersion ?? "unknown version"}) can't ${tooOldFor.what}; it needs ${tooOldFor.min} or newer. With automatic updates on it updates itself within minutes when idle; otherwise run the install command again from the server's page.`,
         // A scheduled backup is tried again later, by when the agent has usually updated.
         retryable: next.kind === "BACKUP",
       });

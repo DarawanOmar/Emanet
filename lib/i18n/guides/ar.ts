@@ -235,6 +235,59 @@ const ar: GuidesDict = {
         secret: "**Secret Access Key**.",
       },
     },
+    drive: {
+      name: "Google Drive",
+      summary: "15 GB مجانًا مع حساب Google، بلا بطاقة. مناسب للنسخ الصغيرة.",
+      intro:
+        "يستطيع أمانة حفظ النسخ في مجلد داخل Google Drive الخاص بك. تطلب Google إعدادًا بسيطًا لمرة واحدة: مشروعًا مجانيًا لك يسجّل أمانة الدخول من خلاله.",
+      free: {
+        amount: "15 GB دائمًا",
+        card: "غير مطلوبة",
+        time: "10 دقائق",
+        note: "مساحة 15 GB مشتركة مع Gmail وGoogle Photos، وتزيدها خطة مدفوعة من Google One أو Workspace. للنسخ الكبيرة، أو إن كانت نسختك الوحيدة، فالأنسب حاوية مثل Backblaze B2: أسرع، ومنفصلة عن حسابك الشخصي.",
+      },
+      steps: {
+        project: {
+          title: "أنشئ مشروعًا وفعّل Google Drive",
+          points: [
+            "افتح Google Cloud وسجّل الدخول. من قائمة المشاريع في الأعلى اضغط **New project**، وسمّه `Emanet` واضغط **Create**. تأكد أنه المشروع المحدد.",
+            "ابحث عن **Google Drive API** وافتحه.",
+            "اضغط **Enable**.",
+          ],
+        },
+        consent: {
+          title: "جهّز شاشة تسجيل الدخول",
+          points: [
+            "افتح **Google Auth Platform** واضغط **Get started**. اكتب `Emanet` اسمًا للتطبيق واختر بريدك.",
+            "تحت **Audience** اختر **External**، وأضف بريدك للتواصل، ووافق على السياسة واضغط **Create**.",
+            "ثم افتح **Audience** من الشريط الجانبي واضغط **Publish app** حتى تظهر **In production**.",
+          ],
+          warn: "لا تتجاوز **Publish app**. ما دام التطبيق في وضع **Testing** تُنهي Google تسجيل الدخول بعد 7 أيام وتتوقف نسخك.",
+        },
+        client: {
+          title: "أنشئ العميل",
+          points: [
+            "افتح **Clients** واضغط **Create client**.",
+            "في **Application type** اختر **Web application**، وسمّه `Emanet`.",
+            "تحت **Authorized redirect URIs** اضغط **Add URI** والصق العنوان أدناه كما هو تمامًا.",
+            "اضغط **Create**.",
+          ],
+          tip: "لا تقبل Google إلا عناوين `https://` باسم نطاق (أو `http://localhost`). العنوان المكوّن من IP فقط لا يعمل.",
+        },
+        keys: {
+          title: "انسخ Client ID وClient secret",
+          points: ["**Client ID** ينتهي بـ `.apps.googleusercontent.com`.", "**Client secret** يبدأ بـ `GOCSPX-`."],
+          warn: "تعرض Google المفتاح السري مرة واحدة فقط. إن ضاع، فافتح العميل وأضف مفتاحًا جديدًا.",
+        },
+      },
+      values: {
+        folder: "أي اسم. ينشئ أمانة المجلد بنفسه.",
+        clientId: "**Client ID**.",
+        secret: "**Client secret**.",
+        after:
+          "اضغط **{save}**، واختر حساب Google، واسمح لأمانة برؤية الملفات التي ينشئها وإدارتها. إن قالت Google إنها لم تتحقق من التطبيق، فهذا مشروعك أنت: اضغط **Advanced** ثم **Go to Emanet**.",
+      },
+    },
     other: {
       name: "Tigris",
       summary: "5 GB مجانًا دائمًا، بلا بطاقة. يُربط كـ S3 آخر.",

@@ -5,7 +5,7 @@ import type { Dict } from "@/lib/i18n/dictionaries/en";
 import { fmt } from "@/lib/i18n/config";
 import type { GuideId, GuidesDict, StepText } from "@/lib/i18n/guides";
 import { Rich } from "./rich";
-import type { AnyGuideDef } from "./types";
+import type { AnyGuideDef, GuideFacts } from "./types";
 
 /** A provider's guide: what the free account gives, then each step with its screenshot. */
 export function GuideView({
@@ -14,12 +14,14 @@ export function GuideView({
   g,
   t,
   locale,
+  facts,
 }: {
   id: GuideId;
   def: AnyGuideDef;
   g: GuidesDict;
   t: Dict;
   locale: string;
+  facts: GuideFacts;
 }) {
   const text = g.providers[id];
   const steps = text.steps as Record<string, StepText>;
@@ -51,7 +53,7 @@ export function GuideView({
           rel="noreferrer noopener"
           className="press mt-4 inline-flex min-h-11 items-center gap-2 rounded-xl bg-btn px-4 text-sm font-semibold text-btn-ink hover:opacity-90"
         >
-          {fmt(g.openSite, { name: text.name })}
+          {fmt(g.openSite, { name: def.signUpName ?? text.name })}
           <ArrowUpRight aria-hidden className="size-4 rtl:-scale-x-100" />
         </a>
       </Card>
@@ -90,7 +92,7 @@ export function GuideView({
                       <Rich text={step.warn} />
                     </Callout>
                   )}
-                  {extra && <div className="mt-4">{extra(g)}</div>}
+                  {extra && <div className="mt-4">{extra(g, facts)}</div>}
                 </div>
                 <Shot label={fmt(g.shotLabel, { title: step.title })} />
               </Card>
@@ -107,13 +109,21 @@ export function GuideView({
             </p>
             <dl className="mt-4 divide-y divide-line overflow-hidden rounded-2xl bg-surface-2">
               <MapRow label={t.storage.provider} value={t.storage.providers[def.provider]} />
-              <MapRow label={t.storage.region} value={text.values.region} example={def.example.region} />
-              <MapRow label={t.storage.endpoint} value={text.values.endpoint} example={def.example.endpoint} />
-              <MapRow label={t.storage.bucket} value={text.values.bucket} example={def.example.bucket} />
-              <MapRow label={t.storage.accessKeyId} value={text.values.keyId} example={def.example.keyId} />
-              <MapRow label={t.storage.secretKey} value={text.values.secret} />
-              <MapRow label={t.storage.pathStyle} value={def.example.pathStyle ? g.on : g.off} />
+              {id === "drive" ? (
+                <>
+                  <MapRow label={t.storage.folder} value={g.providers.drive.values.folder} example="Emanet backups" />
+                  <MapRow label={t.storage.clientId} value={g.providers.drive.values.clientId} />
+                  <MapRow label={t.storage.clientSecret} value={g.providers.drive.values.secret} />
+                </>
+              ) : (
+                <BucketRows values={g.providers[id].values} example={def.example!} g={g} t={t} />
+              )}
             </dl>
+            {id === "drive" && (
+              <Callout tone="tip">
+                <Rich text={fmt(g.providers.drive.values.after, { save: t.storage.saveConnect })} />
+              </Callout>
+            )}
             {id === "other" && (
               <Callout tone="tip">
                 <Rich text={g.otherTip} />
@@ -129,6 +139,29 @@ export function GuideView({
         </li>
       </ol>
     </div>
+  );
+}
+
+function BucketRows({
+  values,
+  example,
+  g,
+  t,
+}: {
+  values: GuidesDict["providers"]["b2"]["values"];
+  example: NonNullable<AnyGuideDef["example"]>;
+  g: GuidesDict;
+  t: Dict;
+}) {
+  return (
+    <>
+      <MapRow label={t.storage.region} value={values.region} example={example.region} />
+      <MapRow label={t.storage.endpoint} value={values.endpoint} example={example.endpoint} />
+      <MapRow label={t.storage.bucket} value={values.bucket} example={example.bucket} />
+      <MapRow label={t.storage.accessKeyId} value={values.keyId} example={example.keyId} />
+      <MapRow label={t.storage.secretKey} value={values.secret} />
+      <MapRow label={t.storage.pathStyle} value={example.pathStyle ? g.on : g.off} />
+    </>
   );
 }
 

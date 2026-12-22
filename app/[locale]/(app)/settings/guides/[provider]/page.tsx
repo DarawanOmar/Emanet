@@ -10,6 +10,7 @@ import { PageHeader, ScreenSkeleton } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
 import { GUIDE_IDS, guidesFor, isGuideId } from "@/lib/i18n/guides";
 import { getI18n } from "@/lib/i18n/server";
+import { redirectUri } from "@/lib/server/drive";
 
 export function generateStaticParams() {
   return GUIDE_IDS.map((provider) => ({ provider }));
@@ -52,7 +53,7 @@ async function Guide({ params }: Pick<PageProps<"/[locale]/settings/guides/[prov
           </>
         }
       />
-      <GuideView id={provider} def={GUIDES[provider]} g={g} t={t} locale={locale} />
+      <GuideView id={provider} def={GUIDES[provider]} g={g} t={t} locale={locale} facts={{ redirectUri: redirectUri() }} />
     </>
   );
 }

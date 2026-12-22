@@ -1,15 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  AbortMultipartUploadCommand,
-  CompleteMultipartUploadCommand,
-  CreateMultipartUploadCommand,
-  DeleteObjectCommand,
-  HeadObjectCommand,
-  UploadPartCommand,
-} from "@aws-sdk/client-s3";
-import type { HeadObjectCommandOutput, S3Client } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import {
+  DRIVE_MIN_AGENT,
   MAX_PART_SIZE,
   MAX_PARTS,
   MIN_PART_SIZE,
@@ -27,9 +18,10 @@ import {
 import type { JobKind, JobStage, JobStatus, JobTrigger, Prisma } from "@/lib/generated/prisma/client";
 import { openSecret } from "@/lib/server/crypto";
 import { db } from "@/lib/server/db";
+import { filesFor, type Seen, type StorageFiles, type StoredFile } from "@/lib/server/files";
 import { notify } from "@/lib/server/notifications";
 import { policySourceSelect, savedSource, sourceOf } from "@/lib/server/source";
-import { clientFor, isGone, keepsVersions, messageOf } from "@/lib/server/storage";
+import { messageOf } from "@/lib/server/storage";
 
 /**
  * Backup runs. The Job table is the queue: a run is queued by the schedule
@@ -45,8 +37,6 @@ export const STAGES = ["PREPARE", "CREATE", "PROTECT", "TRANSFER", "VERIFY"] as 
 export const SCHEDULED_ATTEMPTS = 3;
 /** Wait before attempt 2, attempt 3. */
 const RETRY_DELAYS_MS = [5 * 60_000, 15 * 60_000];
-/** Presigned part URLs work this long; the agent asks again for fresh ones if needed. */
-const PRESIGN_SECONDS = 12 * 60 * 60;
 /** Putting thousands of parts together can take storage minutes. */
 const COMPLETE_TIMEOUT_MS = 5 * 60_000;
 /** Pauses between looks at a finished upload while storage has a hiccup. */
@@ -85,7 +75,7 @@ export async function logJob(jobId: string, lines: LogLine[]) {
 
 export type EnqueueResult =
   | { ok: true; jobId: string }
-  | { ok: false; error: "notFound" | "jobActive" | "agentNotConnected" | "agentTooOldPostgres"; activeJobId?: string };
+  | { ok: false; error: "notFound" | "jobActive" | "agentNotConnected" | "agentTooOldPostgres" | "agentTooOldDrive"; activeJobId?: string };
 
 /**
  * Queues a backup of a policy. Refused while another run of the same policy
@@ -112,6 +102,7 @@ export async function enqueueBackup(
       select: {
         serverId: true,
         sourceType: true,
+        storage: { select: { provider: true } },
         server: { select: { agentVersion: true, _count: { select: { credentials: { where: { revokedAt: null } } } } } },
       },
     });
@@ -123,6 +114,9 @@ export async function enqueueBackup(
     if (options.requireAgent && policy.server._count.credentials === 0) return { ok: false, error: "agentNotConnected" };
     if (options.requireAgent && policy.sourceType === "POSTGRES" && !versionAtLeast(policy.server.agentVersion, POSTGRES_MIN_AGENT)) {
       return { ok: false, error: "agentTooOldPostgres" };
+    }
+    if (options.requireAgent && policy.storage.provider === "GDRIVE" && !versionAtLeast(policy.server.agentVersion, DRIVE_MIN_AGENT)) {
+      return { ok: false, error: "agentTooOldDrive" };
     }
 
     const attempt = options.attempt ?? 1;
@@ -310,16 +304,15 @@ async function dropUpload(jobId: string) {
     select: { id: true, status: true, uploadId: true, objectKey: true, versionId: true, storage: true },
   });
   if (!artifact || artifact.status !== "UPLOADING") return;
-  const file = { Bucket: artifact.storage.bucket, Key: artifact.objectKey };
-  const s3 = clientFor(artifact.storage);
+  const files = filesFor(artifact.storage);
   try {
-    if (artifact.uploadId) await s3.send(new AbortMultipartUploadCommand({ ...file, UploadId: artifact.uploadId }));
-    else await s3.send(new DeleteObjectCommand({ ...file, VersionId: artifact.versionId ?? undefined }));
+    if (artifact.uploadId) await files.abort(artifact);
+    else await files.remove(artifact);
   } catch (error) {
     console.warn("[jobs] could not remove the upload", artifact.objectKey, error);
-    if (!artifact.uploadId) return keepUnchecked(artifact.id);
+    if (!artifact.uploadId || files.closesItself) return keepUnchecked(artifact.id);
   } finally {
-    s3.destroy();
+    files.close();
   }
   await db.artifact.delete({ where: { id: artifact.id } });
 }
@@ -470,9 +463,9 @@ function checkUpload(body: UploadRequest, policy: { sourceType: string; encrypt:
 }
 
 /**
- * Starts the multipart upload of a finished backup file and hands back one
- * presigned URL per part. Asking again (expired links) re-signs the same
- * upload.
+ * Starts the upload of a finished backup file and hands back where to send
+ * it: one presigned URL per part, or Google Drive's upload session. Asking
+ * again (expired links) renews the links of the same upload.
  */
 export async function startUpload(serverId: string, jobId: string, body: UploadRequest) {
   const job = await runningJobOf(serverId, jobId);
@@ -497,7 +490,7 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
   if (invalid) return refuse(400, "uploadInvalid", invalid);
 
   const storage = policy.storage;
-  const s3 = clientFor(storage);
+  const files = filesFor(storage);
   try {
     let artifact = await db.artifact.findUnique({ where: { jobId } });
     if (artifact) {
@@ -510,15 +503,14 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
       if (!same) return refuse(409, "uploadExists", "This job already uploaded a different file.");
     } else {
       const objectKey = objectKeyFor(storage.prefix, policy.server, policy, jobId, body.format);
-      const created = await s3.send(
-        new CreateMultipartUploadCommand({
-          Bucket: storage.bucket,
-          Key: objectKey,
-          ContentType: "application/octet-stream",
-          Metadata: { sha256: body.sha256, job: jobId, policy: policy.id, format: body.format },
-        }),
-      );
-      if (!created.UploadId) throw new Error("Storage did not return an upload id.");
+      const created = await files.begin({
+        objectKey,
+        size: body.size,
+        sha256: body.sha256,
+        format: body.format,
+        jobId,
+        policyId: policy.id,
+      });
       artifact = await db.artifact.create({
         data: {
           jobId,
@@ -526,7 +518,8 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
           storageId: storage.id,
           source: source ?? undefined,
           objectKey,
-          uploadId: created.UploadId,
+          uploadId: created.uploadId,
+          versionId: created.versionId,
           size: BigInt(body.size),
           sha256: body.sha256,
           partSize: body.partSize,
@@ -541,39 +534,23 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
         data: { stage: "TRANSFER", bytesDone: BigInt(0), bytesTotal: BigInt(body.size), heartbeatAt: new Date() },
       });
       await logJob(jobId, [
-        { level: "INFO", stage: "TRANSFER", message: `Upload started: ${body.partMd5s.length} part(s) to ${storage.bucket}/${objectKey}` },
+        { level: "INFO", stage: "TRANSFER", message: `Upload started: ${files.closesItself ? "" : `${body.partMd5s.length} part(s) `}to ${storage.bucket}/${objectKey}` },
       ]);
     }
 
-    const md5s = artifact.partMd5s as string[];
-    const parts = await Promise.all(
-      md5s.map(async (md5, index) => ({
-        partNumber: index + 1,
-        url: await getSignedUrl(
-          s3,
-          new UploadPartCommand({
-            Bucket: storage.bucket,
-            Key: artifact.objectKey,
-            UploadId: artifact.uploadId!,
-            PartNumber: index + 1,
-            ContentMD5: md5,
-          }),
-          // Content-MD5 is signed: a part with other bytes, or without the header, is refused.
-          { expiresIn: PRESIGN_SECONDS, signableHeaders: new Set(["content-md5"]) },
-        ),
-      })),
-    );
+    const { seconds, uploadId, ...targets } = await files.targets(artifact, artifact.partMd5s as string[]);
+    if (uploadId) await db.artifact.updateMany({ where: { id: artifact.id, status: "UPLOADING" }, data: { uploadId } });
     return {
       ok: true as const,
       artifactId: artifact.id,
       objectKey: artifact.objectKey,
-      expiresAt: new Date(Date.now() + PRESIGN_SECONDS * 1000).toISOString(),
-      parts,
+      expiresAt: new Date(Date.now() + seconds * 1000).toISOString(),
+      ...targets,
     };
   } catch (error) {
     return refuse(502, "storageError", `Storage refused the upload: ${messageOf(error)}`);
   } finally {
-    s3.destroy();
+    files.close();
   }
 }
 
@@ -583,26 +560,28 @@ function multipartEtag(partMd5s: string[]) {
   return `${createHash("md5").update(joined).digest("hex")}-${partMd5s.length}`;
 }
 
-/** Looks at a file, again after a pause while storage has a hiccup. Null: it isn't there. */
-async function lookAt(s3: S3Client, bucket: string, key: string, versionId: string | null, expected: boolean): Promise<HeadObjectCommandOutput | null> {
+/** Looks at a file, again after a pause while storage has a hiccup. Null: it isn't there (and wasn't `expected` to be). */
+async function lookAt(files: StorageFiles, file: StoredFile, expected: boolean): Promise<Seen | null> {
   const started = Date.now();
   for (let attempt = 0; ; attempt++) {
+    let problem: unknown = new Error("The file isn't there.");
     try {
-      return await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId ?? undefined }));
+      const seen = await files.look(file);
+      if (seen || !expected) return seen;
     } catch (error) {
-      const gone = await isGone(s3, bucket, error).catch(() => false);
-      if (gone && !expected) return null;
-      const pause = LOOK_PAUSES_MS[attempt];
-      if (pause === undefined || Date.now() - started > LOOK_FOR_MS) throw error;
-      await new Promise((resolve) => setTimeout(resolve, pause));
+      problem = error;
     }
+    const pause = LOOK_PAUSES_MS[attempt];
+    if (pause === undefined || Date.now() - started > LOOK_FOR_MS) throw problem;
+    await new Promise((resolve) => setTimeout(resolve, pause));
   }
 }
 
 /**
  * Finishes the upload and checks what storage now holds: the size must
  * match, and so must the multipart ETag where the provider computes it from
- * MD5s. Only then is the job SUCCEEDED and the file a VERIFIED restore point.
+ * MD5s, or the whole file's SHA-256 (Google Drive). Only then is the job
+ * SUCCEEDED and the file a VERIFIED restore point.
  * Safe to ask again: the agent does when the answer got lost.
  */
 export async function completeUpload(serverId: string, jobId: string, body: CompleteRequest) {
@@ -617,17 +596,19 @@ export async function completeUpload(serverId: string, jobId: string, body: Comp
     return refuse(409, "noUpload", "There is no upload in progress for this job.");
   }
   const parts = Array.isArray(body?.parts) ? body.parts : [];
+  const files = filesFor(artifact.storage, { timeoutMs: COMPLETE_TIMEOUT_MS });
   const ordered =
-    parts.length === artifact.partCount &&
-    parts.every(
-      (part, index) => part?.partNumber === index + 1 && typeof part.etag === "string" && part.etag.length > 0 && part.etag.length < 200,
-    );
-  if (!ordered) return refuse(400, "partsInvalid", `Send all ${artifact.partCount} parts, in order, with their ETags.`);
+    files.closesItself ||
+    (parts.length === artifact.partCount &&
+      parts.every(
+        (part, index) => part?.partNumber === index + 1 && typeof part.etag === "string" && part.etag.length > 0 && part.etag.length < 200,
+      ));
+  if (!ordered) {
+    files.close();
+    return refuse(400, "partsInvalid", `Send all ${artifact.partCount} parts, in order, with their ETags.`);
+  }
 
   await db.job.update({ where: { id: jobId }, data: { stage: "VERIFY", heartbeatAt: new Date() } });
-  const { bucket } = artifact.storage;
-  const key = artifact.objectKey;
-  const s3 = clientFor(artifact.storage, { timeoutMs: COMPLETE_TIMEOUT_MS });
   /** Storage can't say whether the file is good: the run fails, the file stays on record. */
   const unchecked = async (error: unknown) => {
     await keepUnchecked(artifact.id);
@@ -638,54 +619,50 @@ export async function completeUpload(serverId: string, jobId: string, body: Comp
     return refuse(502, "verifyError", "Could not check the upload.");
   };
   try {
-    // R2 reports a version id it won't accept back: don't keep it.
-    const versionOf = (reply: { VersionId?: string }) => (keepsVersions(artifact.storage.provider) ? (reply.VersionId ?? null) : null);
     let { versionId } = artifact;
-    let head: HeadObjectCommandOutput | null = null;
+    let seen: Seen | null = null;
     if (artifact.uploadId) {
       try {
-        const completed = await s3.send(
-          new CompleteMultipartUploadCommand({
-            Bucket: bucket,
-            Key: key,
-            UploadId: artifact.uploadId,
-            MultipartUpload: { Parts: parts.map((part) => ({ PartNumber: part.partNumber, ETag: part.etag })) },
-          }),
-        );
-        versionId = versionOf(completed);
+        versionId = await files.finish(artifact, parts);
       } catch (error) {
         // It may have worked all the same, with only the answer lost.
         try {
-          head = await lookAt(s3, bucket, key, null, false);
+          seen = await lookAt(files, artifact, false);
         } catch {
           return await unchecked(error);
         }
-        if (!head) {
+        if (!seen) {
           await finishFailed(jobId, { error: `Storage could not finish the upload: ${messageOf(error)}`, stage: "VERIFY" });
           return refuse(502, "completeFailed", "Storage could not finish the upload.");
         }
-        versionId = versionOf(head);
+        versionId = seen.versionId;
       }
       // From here on there is a file, not an upload.
       await db.artifact.updateMany({ where: { id: artifact.id, status: "UPLOADING" }, data: { uploadId: null, versionId } });
     }
 
-    if (!head) {
+    const file = { objectKey: artifact.objectKey, versionId, uploadId: null };
+    if (!seen) {
       try {
-        head = await lookAt(s3, bucket, key, versionId, true);
+        seen = await lookAt(files, file, true);
       } catch (error) {
         return await unchecked(error);
       }
     }
-    if (!head) return await unchecked(new Error("The file isn't there."));
+    if (!seen) return await unchecked(new Error("The file isn't there."));
+    // Drive has a checksum of every file it stores. Without it there is nothing to check the content by.
+    if (files.closesItself && !seen.sha256) return await unchecked(new Error("Google Drive reported no checksum yet."));
     const checks: string[] = [];
     const problems: string[] = [];
     const size = Number(artifact.size);
-    if (head.ContentLength === size) checks.push(`Size matches: ${size} bytes.`);
-    else problems.push(`Size differs: storage has ${head.ContentLength ?? "?"} bytes, the agent sent ${size}.`);
+    if (seen.size === size) checks.push(`Size matches: ${size} bytes.`);
+    else problems.push(`Size differs: storage has ${seen.size ?? "?"} bytes, the agent sent ${size}.`);
 
-    const etag = (head.ETag ?? "").replaceAll('"', "");
-    if (/^[0-9a-f]{32}-\d+$/.test(etag)) {
+    const etag = seen.etag ?? "";
+    if (seen.sha256) {
+      if (seen.sha256 === artifact.sha256) checks.push(`SHA-256 of the stored file matches (${seen.sha256}).`);
+      else problems.push(`SHA-256 differs: storage has ${seen.sha256}, the agent sent ${artifact.sha256}.`);
+    } else if (/^[0-9a-f]{32}-\d+$/.test(etag)) {
       const expected = multipartEtag(artifact.partMd5s as string[]);
       if (etag === expected) checks.push(`ETag matches the parts' MD5 checksums (${etag}).`);
       else problems.push(`ETag differs: storage has ${etag}, the parts add up to ${expected}.`);
@@ -696,7 +673,7 @@ export async function completeUpload(serverId: string, jobId: string, body: Comp
     const now = new Date();
     if (problems.length > 0) {
       // A file that doesn't match is useless as a restore point: remove it, keep the record.
-      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId ?? undefined })).catch(() => undefined);
+      await files.remove(file).catch(() => undefined);
       await db.artifact.update({
         where: { id: artifact.id },
         data: { status: "MISMATCH", uploadId: null, versionId, etag: etag || null, deletedAt: now },
@@ -733,7 +710,7 @@ export async function completeUpload(serverId: string, jobId: string, body: Comp
   } catch (error) {
     return await unchecked(error);
   } finally {
-    s3.destroy();
+    files.close();
   }
 }
 
@@ -892,7 +869,7 @@ export async function getJob(id: string) {
           verifiedAt: true,
           checkedAt: true,
           deletedAt: true,
-          storage: { select: { id: true, name: true, bucket: true } },
+          storage: { select: { id: true, name: true, bucket: true, provider: true } },
         },
       },
     },

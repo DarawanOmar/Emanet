@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import type { Prisma } from "../../lib/generated/prisma/client";
+import { startFakeDrive } from "../fake-drive";
 import { startFakeS3 } from "../fake-s3";
 
 /**
@@ -31,11 +35,15 @@ const load = async () => ({
   ...(await import("../../lib/server/storage")),
   ...(await import("../../lib/server/crypto")),
   ...(await import("../../lib/server/users")),
+  ...(await import("../../lib/server/drive")),
+  ...(await import("../../lib/server/file-links")),
+  uploadResumable: (await import("../../agent/src/upload")).uploadResumable,
 });
 type App = Awaited<ReturnType<typeof load>>;
 
 let app: App;
 let s3: Awaited<ReturnType<typeof startFakeS3>>;
+let google: Awaited<ReturnType<typeof startFakeDrive>>;
 let serverId = "";
 let storageId = "";
 let count = 0;
@@ -44,16 +52,19 @@ before(async () => {
   if (!url) return;
   execFileSync(process.execPath, ["node_modules/prisma/build/index.js", "migrate", "deploy"], { env: { ...process.env, DATABASE_URL: url } });
   s3 = await startFakeS3();
+  google = await startFakeDrive();
+  process.env.GOOGLE_TEST_URL = google.url;
   app = await load();
 });
 after(async () => {
   if (!url) return;
   await app.db.$disconnect();
   await s3.close();
+  await google.close();
 });
 beforeEach(async () => {
   if (!url) return;
-  const server = await app.db.server.create({ data: { name: `Server ${++count}`, environment: "OTHER", agentVersion: "0.5.2" } });
+  const server = await app.db.server.create({ data: { name: `Server ${++count}`, environment: "OTHER", agentVersion: "0.6.0" } });
   serverId = server.id;
   await app.db.agentCredential.create({ data: { serverId, tokenHash: createHash("sha256").update(server.id).digest("hex") } as Prisma.AgentCredentialUncheckedCreateInput });
   const storage = await app.db.storageConnection.create({
@@ -252,4 +263,218 @@ test("of several setup forms sent at once, one makes the owner", { skip }, async
   await app.db.user.deleteMany();
   await app.db.user.create({ data: { name: "Old", email: "old@example.com", passwordHash: "x" } });
   assert.equal(await app.createOwner({ name: "New", email: "new@example.com", password: "a long password" }), null);
+});
+
+// ─── Google Drive ────────────────────────────────────────────────────────────
+
+const MiB = 1024 * 1024;
+const sha256 = (body: Buffer) => createHash("sha256").update(body).digest("hex");
+
+/** A connected Drive, as the owner sets it up. */
+async function driveStorage() {
+  Object.assign(google, { account: "person-1", revoked: false, full: false, corrupt: false, breakPieces: 0, dropSessions: false });
+  const { id } = await app.createStorage({
+    name: "Drive", provider: "GDRIVE", endpoint: "", region: "", bucket: "Emanet backups", prefix: "", forcePathStyle: false,
+    accessKeyId: "1-a.apps.googleusercontent.com", secretKey: "secret",
+  });
+  assert.deepEqual(await app.connectDrive(id, "code"), { ok: true, name: "Drive" });
+  return id;
+}
+
+/** A backup to Drive, sent by the agent's own upload code; `beforeComplete` can meddle. */
+async function driveBackup(policyId: string, size = MiB + 5) {
+  const queued = await app.enqueueBackup(policyId, { trigger: "MANUAL", requireAgent: true });
+  assert.ok(queued.ok, JSON.stringify(queued));
+  assert.equal((await app.claimJob(serverId))?.id, queued.jobId);
+  const body = randomBytes(size);
+  const request = {
+    size,
+    sha256: sha256(body),
+    partSize: 16 * MiB,
+    partMd5s: [createHash("md5").update(body).digest("base64")],
+    format: "sql.gz",
+    encrypted: false,
+  };
+  const ask = async () => {
+    const answer = await app.startUpload(serverId, queued.jobId, request);
+    assert.ok(answer.ok, JSON.stringify(answer));
+    return answer;
+  };
+  const started = await ask();
+  assert.deepEqual(started.parts, []);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "emanet-drive-"));
+  const file = path.join(dir, "backup");
+  await writeFile(file, body);
+  const progress: number[] = [];
+  const reporter = { signal: new AbortController().signal, progress: (done: number) => progress.push(done), log: () => undefined };
+  const send = () =>
+    app
+      .uploadResumable({ file, size, pieceSize: MiB / 4, url: started.resumable!.url, renew: ask, reporter: reporter as never })
+      .finally(() => rm(dir, { recursive: true, force: true }));
+  const finish = () => app.completeUpload(serverId, queued.jobId, { parts: [] });
+  const now = async () => ({
+    job: await app.db.job.findUniqueOrThrow({ where: { id: queued.jobId } }),
+    artifact: await app.db.artifact.findUnique({ where: { jobId: queued.jobId } }),
+  });
+  return { jobId: queued.jobId, body, send, finish, now, progress };
+}
+
+test("Google Drive: connected, tested, backed up to, and read back through the app", { skip }, async () => {
+  const drive = await driveStorage();
+  assert.deepEqual(await app.testStorage(drive), { ok: true });
+  assert.deepEqual([...google.files.values()].filter((file) => !file.folder), [], "the test leaves nothing behind");
+
+  const run = await driveBackup((await policy({ storageId: drive })).id);
+  await run.send();
+  assert.ok((await run.finish()).ok);
+  assert.ok((await run.finish()).ok, "asking again is fine");
+  const { job, artifact } = await run.now();
+  assert.deepEqual([job.status, artifact?.status, artifact?.uploadId], ["SUCCEEDED", "VERIFIED", null]);
+  const stored = google.files.get(artifact!.versionId!)!;
+  assert.ok(stored.body.equals(run.body));
+  assert.equal(google.files.get(stored.parents[0])?.name, "Emanet backups");
+  assert.deepEqual(google.tokensOnSessions, [], "the agent's requests carry no Google token");
+
+  // What a restore on an agent downloads, dropped halfway and picked up again.
+  const queued = await restore(artifact!.id, { mode: "TEST" });
+  assert.ok(queued.ok);
+  const spec = await app.claimJob(serverId);
+  assert.ok(spec?.kind === "RESTORE");
+  assert.match(spec.download.url, /\/api\/files\//);
+  assert.ok(!spec.download.url.includes(google.url));
+  const token = spec.download.url.split("/").pop()!;
+  const get = (headers = {}) => app.serveFile(token, new Request("http://app/", { headers }));
+  const whole = await get();
+  assert.equal(whole.status, 200);
+  assert.ok(Buffer.from(await whole.arrayBuffer()).equals(run.body));
+  const rest = await get({ range: "bytes=1000-" });
+  assert.equal(rest.status, 206);
+  assert.ok(Buffer.from(await rest.arrayBuffer()).equals(run.body.subarray(1000)));
+});
+
+test("Google Drive: download links run out, and can't be made up", { skip }, async () => {
+  const request = new Request("http://app/");
+  const old = (await app.fileLink("x", -1)).split("/").pop()!;
+  const expired = await app.serveFile(old, request);
+  assert.equal(expired.status, 403);
+  assert.match(await expired.text(), /expired/, "what the agent looks for to ask again");
+  assert.equal((await app.serveFile("nonsense", request)).status, 404);
+  // A sign-in cookie is signed with the same key, and is still no link.
+  const { SignJWT } = await import("jose");
+  const session = await new SignJWT({ ver: 0 }).setProtectedHeader({ alg: "HS256" }).setSubject("x").setExpirationTime("1h").sign(new TextEncoder().encode(process.env.SESSION_SECRET));
+  assert.equal((await app.serveFile(session, request)).status, 404);
+  // An S3 backup isn't served this way.
+  const artifact = await backup((await policy()).id);
+  assert.equal((await app.serveFile((await app.fileLink(artifact.id, 60)).split("/").pop()!, request)).status, 404);
+});
+
+test("Google Drive: an upload goes on after broken pieces and a lost session", { skip, timeout: 60_000 }, async () => {
+  const run = await driveBackup((await policy({ storageId: await driveStorage() })).id);
+  google.breakPieces = 2;
+  await run.send();
+  assert.ok((await run.finish()).ok);
+
+  const second = await driveBackup((await policy({ storageId: await driveStorage() })).id);
+  google.dropSessions = true;
+  await second.send();
+  assert.ok((await second.finish()).ok);
+  const { artifact } = await second.now();
+  assert.ok(google.files.get(artifact!.versionId!)!.body.equals(second.body));
+});
+
+test("Google Drive: a damaged or unfinished upload is never a restore point", { skip, timeout: 60_000 }, async () => {
+  const storage = await driveStorage();
+  const damaged = await driveBackup((await policy({ storageId: storage })).id);
+  google.corrupt = true;
+  await damaged.send();
+  const answer = await damaged.finish();
+  assert.ok(!answer.ok && /SHA-256 differs/.test(answer.message));
+  const { job, artifact } = await damaged.now();
+  assert.deepEqual([job.status, artifact?.status], ["FAILED", "MISMATCH"]);
+  assert.ok(!google.files.has(artifact!.versionId!), "removed from the Drive");
+
+  const half = await driveBackup((await policy({ storageId: storage })).id);
+  assert.equal((await half.finish()).ok, false);
+  assert.deepEqual([(await half.now()).job.status, (await half.now()).artifact], ["FAILED", null]);
+});
+
+test("Google Drive: cancelling after the last byte leaves no file behind", { skip }, async () => {
+  const run = await driveBackup((await policy({ storageId: await driveStorage() })).id);
+  await run.send();
+  const { artifact } = await run.now();
+  assert.ok(google.files.has(artifact!.versionId!));
+  await app.finishFailed(run.jobId, { error: "Cancelled.", canceled: true });
+  assert.ok(!google.files.has(artifact!.versionId!));
+  assert.equal((await run.now()).artifact, null);
+});
+
+test("Google Drive: old backups are deleted, lost ones noticed, and a lost sign-in blames no backup", { skip, timeout: 60_000 }, async () => {
+  const storage = await driveStorage();
+  const { id } = await policy({ storageId: storage, retentionMode: "COUNT", retentionValue: 1 });
+  const ids: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const run = await driveBackup(id, 1000);
+    await run.send();
+    assert.ok((await run.finish()).ok);
+    ids.push((await run.now()).artifact!.versionId!);
+  }
+
+  // Signed out by Google: nothing may be marked deleted or missing.
+  google.revoked = true;
+  await app.db.storageConnection.update({ where: { id: storage }, data: { accessKeyId: "2-b.apps.googleusercontent.com", driveTokenEnc: app.sealSecret("gone") } });
+  assert.equal((await app.applyRetention(id))?.deleted, 0);
+  const checked = await app.checkPolicyBackups(id);
+  assert.equal(checked.missing, 0);
+  assert.match(checked.error ?? "", /Reconnect/);
+
+  // Another account is refused while backups are stored; the first one is welcome back.
+  google.revoked = false;
+  google.account = "person-2";
+  assert.deepEqual(await app.connectDrive(storage, "code"), { ok: false, error: "driveOtherAccount" });
+  google.account = "person-1";
+  assert.ok((await app.connectDrive(storage, "code")).ok);
+
+  assert.equal((await app.applyRetention(id))?.deleted, 1);
+  assert.deepEqual(ids.map((file) => google.files.has(file)), [false, true]);
+  google.files.get(ids[1])!.trashed = true;
+  assert.equal((await app.checkPolicyBackups(id)).missing, 1, "in the bin counts as gone");
+  google.files.get(ids[1])!.trashed = false;
+  assert.equal((await app.checkPolicyBackups(id)).ok, 1, "and is found again when it's put back");
+});
+
+test("Google Drive: what the form refuses", { skip }, async () => {
+  const id = await driveStorage();
+  const form = {
+    name: "Drive", provider: "GDRIVE" as const, endpoint: "", region: "", bucket: "Emanet backups", prefix: "", forcePathStyle: false,
+    accessKeyId: "2-b.apps.googleusercontent.com", secretKey: "secret",
+  };
+  const why = (result: { ok: true } | { ok: false; error: string }) => (result.ok ? "accepted" : result.error);
+  assert.equal(why(app.checkStorage({ ...form, accessKeyId: "nope" }, false)), "clientIdInvalid");
+  assert.equal(why(app.checkStorage({ ...form, bucket: "a/b" }, false)), "folderInvalid");
+  assert.equal(why(await app.updateStorage(id, { ...form, provider: "S3" })), "providerFixed");
+  assert.equal(why(await app.updateStorage(id, { ...form, secretKey: "" })), "clientSecretRequired");
+  const run = await driveBackup((await policy({ storageId: id })).id, 1000);
+  await run.send();
+  assert.ok((await run.finish()).ok);
+  assert.equal(why(await app.updateStorage(id, form)), "clientInUse");
+  // The permission left unticked on Google's page.
+  google.scope = "openid";
+  assert.deepEqual(await app.connectDrive(id, "code"), { ok: false, error: "driveDenied" });
+  google.scope = "https://www.googleapis.com/auth/drive.file";
+
+  await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.5.2" } });
+  const old = await app.enqueueBackup((await policy({ storageId: id })).id, { trigger: "MANUAL", requireAgent: true });
+  assert.equal(why(old), "agentTooOldDrive");
+  const scheduled = await app.enqueueBackup((await policy({ storageId: id })).id, { trigger: "SCHEDULE" });
+  assert.ok(scheduled.ok);
+  assert.equal(await app.claimJob(serverId), null);
+  assert.match((await app.db.job.findUniqueOrThrow({ where: { id: scheduled.jobId } })).error ?? "", /can't upload to Google Drive; it needs 0\.6\.0/);
+});
+
+test("Google Drive: a full Drive says so", { skip, timeout: 60_000 }, async () => {
+  const run = await driveBackup((await policy({ storageId: await driveStorage() })).id);
+  google.full = true;
+  await assert.rejects(run.send(), /Google Drive is full/);
+  google.full = false;
+  await app.finishFailed(run.jobId, { error: "full", retryable: false });
 });

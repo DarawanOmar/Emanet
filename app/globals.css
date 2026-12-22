@@ -766,6 +766,23 @@
   .shot-page[data-brand="tg"] .shot-side-active {
     box-shadow: inset 3px 0 0 var(--s-brand);
   }
+  /* Google Cloud: white pages, thin grey lines, blue buttons and a pale blue for where you are. */
+  .shot-page[data-brand="gd"] {
+    --s-bg: #ffffff;
+    --s-card: #ffffff;
+    --s-line: #dadce0;
+    --s-ink: #202124;
+    --s-ink-2: #5f6368;
+    --s-ink-3: #80868b;
+    --s-side: #ffffff;
+    --s-side-active: #e8f0fe;
+    --s-brand: #1a73e8;
+    --s-btn: #1a73e8;
+    --s-link: #1a73e8;
+    --s-focus: #1a73e8;
+    --s-btn-radius: 4px;
+    --s-radius: 8px;
+  }
   /* A sign-up page on the provider's marketing site. */
   .shot-page[data-site] {
     --s-bg: #ffffff;
@@ -1203,6 +1220,10 @@
   }
   .shot-tile[data-brand="cf"] {
     background: #f6821f;
+  }
+  .shot-tile[data-brand="gd"] {
+    background: #1a73e8;
+    color: #ffffff;
   }
   .shot-tile[data-brand="tg"] {
     background: #09090b;

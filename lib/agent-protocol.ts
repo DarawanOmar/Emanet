@@ -109,6 +109,9 @@ export const RESTORE_MIN_AGENT = "0.3.0";
 /** PostgreSQL backups and restores run on agents from this version on; the app never hands them to older ones. */
 export const POSTGRES_MIN_AGENT = "0.5.0";
 
+/** Backups to Google Drive upload in one resumable session, which agents know from this version on. Restores need nothing new. */
+export const DRIVE_MIN_AGENT = "0.6.0";
+
 /**
  * Where a restore writes. MYSQL / POSTGRES: a database on the server the
  * policy names (host and port), with the account to use. DIRECTORY: an
@@ -206,6 +209,12 @@ export type UploadResponse = {
   objectKey: string;
   expiresAt: string;
   parts: Array<{ partNumber: number; url: string }>;
+  /**
+   * Google Drive: no parts, but one address the whole file is PUT to, a piece
+   * after the other (Content-Range; 308 until the last one). Complete it with
+   * an empty `parts`.
+   */
+  resumable?: { url: string };
 };
 
 export type CompleteRequest = { parts: Array<{ partNumber: number; etag: string }> };

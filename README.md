@@ -1,7 +1,7 @@
 # Emanet
 
 Backs up your Linux servers from one dashboard: MySQL, PostgreSQL and folders.
-Backups are scheduled, encrypted, sent to an S3-compatible bucket (B2, R2, S3),
+Backups are scheduled, encrypted, sent to an S3-compatible bucket (B2, R2, S3) or Google Drive,
 checked, and restorable on any of your servers.
 
 <picture>
@@ -182,7 +182,7 @@ Remove the `DEV_S3_*` lines.
 
 1. Open your domain right away: the first visit creates the owner account.
 2. **Settings**: turn on two-factor sign-in, and send a test email.
-3. **Storage**: add your bucket and test it.
+3. **Storage**: add your bucket and test it, or connect a Google Drive. **Settings → Guides** shows how, step by step.
 4. **Servers**: add a server and run its install command there (it needs Node 20+).
 5. **Backups**: create a policy, and save its passphrase.
 

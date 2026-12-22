@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import nodemailer, { type Transporter } from "nodemailer";
 import type { NotificationKind, Prisma } from "@/lib/generated/prisma/client";
 import { dirOf, isLocale, type Locale } from "@/lib/i18n/config";
+import { appUrl } from "@/lib/server/app-url";
 import { db } from "@/lib/server/db";
 import { dictionary, renderEmail, renderPush, renderTestEmail, type Email, type NotificationData } from "@/lib/server/emails";
 import { pushConfig, pushDeviceCount, sendPushMessages, type PushMessage } from "@/lib/server/push";
@@ -147,10 +148,6 @@ let transport: Transporter | null = null;
 function mailer() {
   transport ??= nodemailer.createTransport(process.env.SMTP_URL!.trim());
   return transport;
-}
-
-function appUrl() {
-  return (process.env.APP_URL ?? "http://localhost:3100").replace(/\/+$/, "");
 }
 
 const RESEND_URL = "https://api.resend.com/emails";
