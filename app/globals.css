@@ -1,0 +1,1341 @@
+/* Hallmark · theme: custom (vibe: "pocket ledger, pine vault, marigold coin")
+ * paper oklch(96.8% 0.008 90) · accent oklch(84% 0.15 88) marigold · Outfit + Noto Kufi Arabic
+ * scope: app UI (no page macrostructure) · tone: soft-utilitarian
+ * product: Emanet Backup — servers, storage, backup policies, history, restore
+ */
+@import "tailwindcss";
+
+/* ---- colours (Settings → Appearance) ----
+ * A palette sets --hue (the brand: buttons, the tint in text), --tint (the
+ * cream paper), --sat (how colourful the brand shades are: 0 grey, 1 normal)
+ * and the accent --gold / --gold-ink / --gold-deep (named after the default
+ * marigold). The presets and the person's own palette live in
+ * lib/appearance.ts, whose THEME_SCRIPT puts them on <html>; the values here
+ * are the default palette, for the moment before it runs.
+ *
+ * Everything else is derived from them, once per look: light (cream, white,
+ * tinted) and dark (night, dim, black), chosen separately, with data-theme
+ * saying which one applies. [data-preview="<look>"] draws a look inside the
+ * picker whatever is applied. Each look's --paper is mirrored in
+ * lib/appearance.ts (paperOf) for the browser bar: keep them in sync. */
+:root {
+  --hue: 165;
+  --tint: 90;
+  --sat: 1;
+  --gold: oklch(84% 0.15 88);
+  --gold-ink: oklch(26% 0.05 80);
+  --gold-deep: oklch(58% 0.14 70);
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in: cubic-bezier(0.55, 0, 1, 0.45);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --tabbar-h: 4.25rem;
+  /* Width of the side rail on wide screens; the screens start beside it.
+     So layouts that depend on a screen's width (settings, storage) use
+     container queries (@container, @3xl:…), not the window's breakpoints. */
+  --rail-w: 5.5rem;
+
+  /* Guides: the numbered rings on provider screenshots and the matching
+     numbers in each step's text. Not a palette colour: it has to stand out
+     on Backblaze red, AWS orange and Cloudflare orange alike. */
+  --mark: oklch(56% 0.23 352);
+  --mark-ink: oklch(100% 0 0);
+}
+
+/* Light: cream (the default light look) */
+:root,
+[data-preview="cream"],
+[data-preview="white"],
+[data-preview="tinted"] {
+  color-scheme: light;
+
+  /* surfaces */
+  --paper: oklch(96.8% calc(0.008 * var(--sat)) var(--tint));
+  --surface: oklch(99.4% calc(0.004 * var(--sat)) var(--tint));
+  --surface-2: oklch(93.6% calc(0.011 * var(--sat)) var(--tint));
+  --line: oklch(89.5% calc(0.011 * var(--sat)) var(--tint));
+
+  /* text */
+  --ink: oklch(21% calc(0.025 * var(--sat)) var(--hue));
+  --ink-2: oklch(41% calc(0.022 * var(--sat)) var(--hue));
+  --ink-3: oklch(53% calc(0.018 * var(--sat)) var(--hue));
+
+  /* the deep brand colour (the health card), with its own text colours */
+  --pine: oklch(28% calc(0.055 * var(--sat)) var(--hue));
+  --pine-2: oklch(35% calc(0.06 * var(--sat)) var(--hue));
+  --pine-ink: oklch(97% calc(0.012 * var(--sat)) var(--tint));
+  --pine-ink-2: oklch(84% calc(0.03 * var(--sat)) var(--hue));
+
+  /* the Emanet mark (components/brand.tsx): a cream tile with the bundle in
+     the brand colour. Dark looks turn it round, as app/icon.svg does. */
+  --brand-tile: var(--pine-ink);
+  --brand-edge: var(--line);
+  --brand-cloth: var(--pine);
+  --brand-fold: var(--gold);
+
+  /* single-series chart marks; a lighter step in dark mode */
+  --chart: oklch(45% calc(0.07 * var(--sat)) var(--hue));
+
+  /* primary button */
+  --btn: oklch(24% calc(0.04 * var(--sat)) var(--hue));
+  --btn-ink: oklch(97% calc(0.012 * var(--sat)) var(--tint));
+
+  /* the one accent (--gold, set by the palette): the "run now" button, focus,
+     and anything running right now */
+  --focus: var(--gold-deep);
+
+  /* meaning: verified / failed / needs a look (offline agent, stale backup) */
+  --pos: oklch(47% 0.12 155);
+  --pos-soft: oklch(93% 0.045 155);
+  --neg: oklch(52% 0.19 28);
+  --neg-soft: oklch(94% 0.035 28);
+  --warn: oklch(55% 0.13 70);
+  --warn-soft: oklch(94% 0.05 85);
+
+  /* pass/fail chart marks (overview runs chart). Status hues, stepped for
+     fills: validated with the dataviz palette checks (CVD ΔE ≥ 8) per mode */
+  --chart-ok: oklch(47% 0.12 155);
+  --chart-fail: oklch(52% 0.19 28);
+
+  --scrim: oklch(15% calc(0.02 * var(--sat)) var(--hue) / 0.5);
+  --shadow-card: 0 1px 2px oklch(21% calc(0.025 * var(--sat)) var(--hue) / 0.04),
+    0 8px 24px -12px oklch(21% calc(0.025 * var(--sat)) var(--hue) / 0.12);
+  --shadow-float: 0 10px 30px -10px oklch(21% calc(0.025 * var(--sat)) var(--hue) / 0.35);
+}
+
+/* Light: white. Plain white, cards drawn with a hairline. */
+:root[data-theme="light"][data-light="white"],
+[data-preview="white"] {
+  --paper: oklch(100% 0 0);
+  --surface: oklch(100% 0 0);
+  --surface-2: oklch(95.6% calc(0.005 * var(--sat)) var(--tint));
+  --line: oklch(91.5% calc(0.006 * var(--sat)) var(--tint));
+  --shadow-card: 0 0 0 1px oklch(91.5% calc(0.006 * var(--sat)) var(--tint)),
+    0 6px 18px -14px oklch(21% calc(0.025 * var(--sat)) var(--hue) / 0.2);
+}
+
+/* Light: tinted. Paper and cards washed with the brand colour. */
+:root[data-theme="light"][data-light="tinted"],
+[data-preview="tinted"] {
+  --paper: oklch(94.2% calc(0.024 * var(--sat)) var(--hue));
+  --surface: oklch(98.6% calc(0.01 * var(--sat)) var(--hue));
+  --surface-2: oklch(91.2% calc(0.028 * var(--sat)) var(--hue));
+  --line: oklch(87.6% calc(0.026 * var(--sat)) var(--hue));
+  --ink-3: oklch(50% calc(0.02 * var(--sat)) var(--hue));
+}
+
+/* Dark: night (the default dark look). data-theme is set before first paint
+   from the saved choice, following the system setting while that is
+   "System" (lib/appearance.ts). */
+:root[data-theme="dark"],
+[data-preview="night"],
+[data-preview="dim"],
+[data-preview="black"] {
+  color-scheme: dark;
+
+  --paper: oklch(15.5% calc(0.012 * var(--sat)) var(--hue));
+  --surface: oklch(20% calc(0.015 * var(--sat)) var(--hue));
+  --surface-2: oklch(25% calc(0.018 * var(--sat)) var(--hue));
+  --line: oklch(29.5% calc(0.018 * var(--sat)) var(--hue));
+
+  --ink: oklch(95% calc(0.008 * var(--sat)) var(--tint));
+  --ink-2: oklch(78% calc(0.014 * var(--sat)) var(--hue));
+  --ink-3: oklch(66% calc(0.014 * var(--sat)) var(--hue));
+
+  --pine: oklch(30% calc(0.06 * var(--sat)) var(--hue));
+  --pine-2: oklch(37% calc(0.065 * var(--sat)) var(--hue));
+  --chart: oklch(74% calc(0.08 * var(--sat)) var(--hue));
+
+  /* the mark turned round: a brand-colour tile with the bundle in cream */
+  --brand-tile: var(--pine);
+  --brand-edge: var(--pine-2);
+  --brand-cloth: var(--pine-ink);
+  --brand-fold: var(--gold-deep);
+
+  --btn: oklch(93% calc(0.012 * var(--sat)) var(--tint));
+  --btn-ink: oklch(20% calc(0.025 * var(--sat)) var(--hue));
+
+  --focus: var(--gold);
+
+  --pos: oklch(78% 0.14 155);
+  --pos-soft: oklch(30% 0.05 155);
+  --neg: oklch(74% 0.15 28);
+  --neg-soft: oklch(30% 0.06 28);
+  --warn: oklch(82% 0.13 80);
+  --warn-soft: oklch(31% 0.05 75);
+
+  /* the text tokens above are too close for red/green-blind eyes as fills */
+  --chart-ok: oklch(67% 0.15 155);
+  --chart-fail: oklch(54% 0.18 28);
+
+  --scrim: oklch(8% calc(0.01 * var(--sat)) var(--hue) / 0.65);
+  --shadow-card: 0 0 0 1px oklch(29.5% calc(0.018 * var(--sat)) var(--hue));
+  --shadow-float: 0 10px 30px -10px oklch(0% 0 0 / 0.6);
+}
+
+/* Dark: dim. Softer and lighter, easier on the eyes in a lit room. */
+:root[data-theme="dark"][data-dark="dim"],
+[data-preview="dim"] {
+  --paper: oklch(23% calc(0.022 * var(--sat)) var(--hue));
+  --surface: oklch(27.5% calc(0.024 * var(--sat)) var(--hue));
+  --surface-2: oklch(32.5% calc(0.026 * var(--sat)) var(--hue));
+  --line: oklch(37% calc(0.026 * var(--sat)) var(--hue));
+
+  --ink-3: oklch(70% calc(0.014 * var(--sat)) var(--hue));
+
+  --pine: oklch(36% calc(0.065 * var(--sat)) var(--hue));
+  --pine-2: oklch(42% calc(0.07 * var(--sat)) var(--hue));
+
+  --pos-soft: oklch(36% 0.06 155);
+  --neg-soft: oklch(36% 0.07 28);
+  --warn-soft: oklch(37% 0.06 75);
+
+  --shadow-card: 0 0 0 1px oklch(37% calc(0.026 * var(--sat)) var(--hue));
+}
+
+/* Dark: black. True black paper: on OLED screens those pixels are off. */
+:root[data-theme="dark"][data-dark="black"],
+[data-preview="black"] {
+  --paper: oklch(0% 0 0);
+  --surface: oklch(14.5% calc(0.01 * var(--sat)) var(--hue));
+  --surface-2: oklch(19.5% calc(0.013 * var(--sat)) var(--hue));
+  --line: oklch(24% calc(0.014 * var(--sat)) var(--hue));
+
+  --pine: oklch(26% calc(0.055 * var(--sat)) var(--hue));
+  --pine-2: oklch(33% calc(0.06 * var(--sat)) var(--hue));
+
+  --scrim: oklch(0% 0 0 / 0.7);
+  --shadow-card: 0 0 0 1px oklch(24% calc(0.014 * var(--sat)) var(--hue));
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-pine: var(--pine);
+  --color-pine-2: var(--pine-2);
+  --color-pine-ink: var(--pine-ink);
+  --color-pine-ink-2: var(--pine-ink-2);
+  --color-chart: var(--chart);
+  --color-chart-ok: var(--chart-ok);
+  --color-chart-fail: var(--chart-fail);
+  --color-btn: var(--btn);
+  --color-btn-ink: var(--btn-ink);
+  --color-gold: var(--gold);
+  --color-gold-ink: var(--gold-ink);
+  --color-gold-deep: var(--gold-deep);
+  --color-focus: var(--focus);
+  --color-pos: var(--pos);
+  --color-pos-soft: var(--pos-soft);
+  --color-neg: var(--neg);
+  --color-neg-soft: var(--neg-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-scrim: var(--scrim);
+  --color-mark: var(--mark);
+  --color-mark-ink: var(--mark-ink);
+
+  --font-sans: var(--font-outfit), var(--font-kufi), ui-sans-serif, system-ui,
+    sans-serif;
+  /* Install commands, object keys and log lines. */
+  --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --shadow-card: var(--shadow-card);
+  --shadow-float: var(--shadow-float);
+
+  --ease-out: var(--ease-out);
+  --ease-in: var(--ease-in);
+  --ease-in-out: var(--ease-in-out);
+
+  --animate-rise: rise 420ms var(--ease-out) both;
+  --animate-fade: fade 240ms var(--ease-out) both;
+  --animate-pop: pop 360ms var(--ease-out) both;
+  --animate-shimmer: shimmer 1.4s linear infinite;
+  --animate-shake: shake 380ms var(--ease-out) both;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+@keyframes grow-x {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+/* A progress bar whose end isn't known yet (a dump still being written). */
+@keyframes slide-x {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+@keyframes slide-x-rtl {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(-340%);
+  }
+}
+/* A wrong sign-in code: the boxes shake once, like a head saying no. */
+@keyframes shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-6px);
+  }
+  40% {
+    transform: translateX(5px);
+  }
+  60% {
+    transform: translateX(-3px);
+  }
+  80% {
+    transform: translateX(2px);
+  }
+}
+/* The caret in the code boxes (the real input sits invisible on top of them). */
+@keyframes caret-blink {
+  0%,
+  55% {
+    opacity: 1;
+  }
+  56%,
+  100% {
+    opacity: 0;
+  }
+}
+/* A running job's dot: breathes, so "in progress" reads without words. */
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* Base and component rules live in layers so Tailwind utilities can override them. */
+/* ---- base: behave like an installed app, not a web page ---- */
+@layer base {
+  html {
+    background: var(--paper);
+    color: var(--ink);
+    overflow-x: clip;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  body {
+    min-height: 100dvh;
+    overflow-x: clip;
+    font-family: var(--font-sans);
+    font-weight: 400;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: none;
+    touch-action: manipulation;
+  }
+
+  /* Arabic script sits taller than Latin; give lines more room. */
+  :lang(ar) body,
+  :lang(ckb) body {
+    line-height: 1.7;
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-style: normal;
+    text-wrap: balance;
+  }
+
+  button,
+  a,
+  [role="button"],
+  summary {
+    -webkit-touch-callout: none;
+    user-select: none;
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  /* 16px+ inputs so iOS never zooms the page on focus */
+  input,
+  select,
+  textarea {
+    font-size: 1rem;
+    font-family: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: var(--gold);
+    color: var(--gold-ink);
+  }
+}
+
+@layer components {
+  /* Sizes, counts and times: digits never shift width, and always read left-to-right. */
+  .num {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  /* Commands, paths, object keys: always left-to-right, wrap anywhere. */
+  .code {
+    font-family: var(--font-mono);
+    font-size: 0.875em;
+    direction: ltr;
+    unicode-bidi: isolate;
+    overflow-wrap: anywhere;
+  }
+
+  /* Press feedback for anything tappable. */
+  .press {
+    transition:
+      transform 140ms var(--ease-out),
+      background-color 160ms var(--ease-out),
+      opacity 160ms var(--ease-out);
+  }
+  .press:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  /* Hover only where a real pointer exists, so touch never gets stuck states. */
+  @media (hover: hover) {
+    .hover-surface:hover {
+      background: var(--surface-2);
+    }
+  }
+
+  .skeleton {
+    border-radius: 0.75rem;
+    background: linear-gradient(
+      90deg,
+      var(--surface-2) 25%,
+      var(--line) 50%,
+      var(--surface-2) 75%
+    );
+    background-size: 200% 100%;
+    animation: shimmer 1.4s linear infinite;
+  }
+
+  .bar-grow {
+    transform-origin: left center;
+    animation: grow-x 700ms var(--ease-out) both;
+  }
+  [dir="rtl"] .bar-grow {
+    transform-origin: right center;
+  }
+
+  .breathe {
+    animation: breathe 1.6s var(--ease-in-out) infinite;
+  }
+
+  .otp-caret {
+    animation: caret-blink 1.1s linear infinite;
+  }
+
+  /* Progress: scaled, not resized, so updates stay on the compositor. */
+  .bar-fill {
+    transform-origin: left center;
+    transition: transform 600ms var(--ease-out);
+  }
+  [dir="rtl"] .bar-fill {
+    transform-origin: right center;
+  }
+  .bar-indeterminate {
+    width: 30%;
+    animation: slide-x 1.5s var(--ease-in-out) infinite;
+  }
+  [dir="rtl"] .bar-indeterminate {
+    animation-name: slide-x-rtl;
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Captions of the guide's film, in the app's font. */
+  .guide-film::cue {
+    font-family: var(--font-sans);
+    font-size: 0.86em;
+    line-height: 1.5;
+    color: #f7f4ee;
+    background: rgb(13 29 24 / 0.86);
+  }
+
+  /* Colour slider: the track shows the colours (--track), the thumb the
+     chosen one (--thumb). 44px tall so it's easy to grab. */
+  .range {
+    -webkit-appearance: none;
+    appearance: none;
+    display: block;
+    width: 100%;
+    height: 2.75rem;
+    background: transparent;
+    cursor: pointer;
+  }
+  .range::-webkit-slider-runnable-track {
+    height: 0.75rem;
+    border-radius: 9999px;
+    background: var(--track);
+    box-shadow: inset 0 0 0 1px oklch(0% 0 0 / 0.08);
+  }
+  .range::-moz-range-track {
+    height: 0.75rem;
+    border-radius: 9999px;
+    background: var(--track);
+    box-shadow: inset 0 0 0 1px oklch(0% 0 0 / 0.08);
+  }
+  .range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    box-sizing: border-box;
+    width: 1.75rem;
+    height: 1.75rem;
+    margin-top: -0.5rem;
+    border: 3px solid oklch(100% 0 0);
+    border-radius: 9999px;
+    background: var(--thumb);
+    box-shadow: 0 1px 4px oklch(0% 0 0 / 0.35);
+    transition: transform 140ms var(--ease-out);
+  }
+  .range::-moz-range-thumb {
+    box-sizing: border-box;
+    width: 1.75rem;
+    height: 1.75rem;
+    border: 3px solid oklch(100% 0 0);
+    border-radius: 9999px;
+    background: var(--thumb);
+    box-shadow: 0 1px 4px oklch(0% 0 0 / 0.35);
+    transition: transform 140ms var(--ease-out);
+  }
+  .range:active::-webkit-slider-thumb {
+    transform: scale(1.12);
+  }
+  .range:active::-moz-range-thumb {
+    transform: scale(1.12);
+  }
+  .range:focus-visible {
+    outline: none;
+  }
+  .range:focus-visible::-webkit-slider-thumb {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .range:focus-visible::-moz-range-thumb {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+}
+
+/* ---- guides: screenshots of the storage providers' websites ----
+ * Drawn in HTML (components/guides/shot.tsx) so they stay sharp and match
+ * each step's numbered marks. The page inside the browser frame keeps the
+ * provider's own light look whatever the app's theme, like a real
+ * screenshot; only the browser frame follows the app. The provider colours
+ * are their brands', so they are set here and nowhere else. */
+@layer components {
+  .shot {
+    container: shot / inline-size;
+    overflow: hidden;
+    border-radius: 1rem;
+    background: var(--surface-2);
+    box-shadow: var(--shadow-card), 0 0 0 1px var(--line);
+  }
+
+  /* The browser's tab strip and address bar. */
+  .shot-chrome {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    padding: 0.5rem 0.75rem;
+  }
+  .shot-dots {
+    display: flex;
+    gap: 0.375rem;
+  }
+  .shot-dots i {
+    display: block;
+    width: 0.625rem;
+    height: 0.625rem;
+    border-radius: 9999px;
+    background: var(--line);
+  }
+  .shot-url {
+    display: flex;
+    min-width: 0;
+    flex: 1;
+    align-items: center;
+    gap: 0.375rem;
+    border-radius: 9999px;
+    background: var(--surface);
+    padding: 0.25rem 0.75rem;
+    color: var(--ink-2);
+    font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 0.75rem;
+    line-height: 1.4;
+    direction: ltr;
+  }
+  .shot-url span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .shot-url svg {
+    flex-shrink: 0;
+    width: 0.75rem;
+    height: 0.75rem;
+  }
+
+  /* ---- the provider's page ---- */
+  .shot-page {
+    --s-bg: #f4f5f7;
+    --s-card: #ffffff;
+    --s-line: #dfe2e7;
+    --s-ink: #1d2433;
+    --s-ink-2: #4f596b;
+    --s-ink-3: #8a93a3;
+    --s-faint: #e8eaee;
+    --s-head: #ffffff;
+    --s-head-ink: #1d2433;
+    --s-side: #ffffff;
+    --s-side-ink: #3d4656;
+    --s-side-active: #eef1f5;
+    --s-brand: #1d2433;
+    --s-btn: #1d2433;
+    --s-btn-ink: #ffffff;
+    --s-link: #1a64d6;
+    --s-radius: 6px;
+    --s-btn-radius: 6px;
+    --s-input: #ffffff;
+    --s-focus: #1a64d6;
+
+    /* Annotation: the numbered rings that point at what to click. */
+    --s-mark: var(--mark);
+
+    position: relative;
+    display: flex;
+    min-height: 15rem;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--s-bg);
+    color: var(--s-ink);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 12.5px;
+    line-height: 1.45;
+    text-align: left;
+    user-select: none;
+  }
+
+  /* Backblaze: white header with the red flame, Bootstrap-blue buttons and links. */
+  .shot-page[data-brand="b2"] {
+    --s-brand: #e21e29;
+    --s-btn: #3b82c4;
+    --s-link: #337ab7;
+    --s-side-active: #fdecec;
+    --s-bg: #f5f6f8;
+    --s-btn-radius: 4px;
+    --s-radius: 4px;
+    --s-focus: #337ab7;
+  }
+  /* Its dialogs: a large, light, centred title. */
+  .shot-page[data-brand="b2"] .shot-modal-title {
+    justify-content: center;
+    font-size: 1.35rem;
+    font-weight: 300;
+  }
+  .shot-page[data-brand="b2"] .shot-modal-title svg {
+    display: none;
+  }
+  /* AWS console (Cloudscape): squid-ink header, orange pill buttons, blue links. */
+  .shot-page[data-brand="aws"] {
+    --s-head: #0f1b2a;
+    --s-head-ink: #ffffff;
+    --s-brand: #ff9900;
+    --s-btn: #ff9900;
+    --s-btn-ink: #0f141a;
+    --s-link: #006ce0;
+    --s-side-active: #ffffff;
+    --s-bg: #ffffff;
+    --s-btn-radius: 9999px;
+    --s-radius: 12px;
+    --s-ink: #0f141a;
+    --s-ink-2: #424650;
+    --s-focus: #006ce0;
+  }
+  /* Cloudflare: orange cloud, bright blue buttons, white sidebar with grey pills. */
+  .shot-page[data-brand="cf"] {
+    --s-brand: #f6821f;
+    --s-btn: #1a6ff5;
+    --s-link: #1a6ff5;
+    --s-side-active: #efefef;
+    --s-bg: #fafafa;
+    --s-line: #e3e3e3;
+    --s-btn-radius: 6px;
+    --s-radius: 10px;
+    --s-focus: #1a6ff5;
+    --s-ink: #222222;
+    --s-ink-2: #555555;
+    --s-ink-3: #8c8c8c;
+  }
+  .shot-page[data-brand="cf"] .shot-side-active {
+    box-shadow: none;
+  }
+  /* Tigris: white page, grey panels, indigo buttons, no top bar (the logo heads the sidebar). */
+  .shot-page[data-brand="tg"] {
+    --s-bg: #ffffff;
+    --s-card: #ffffff;
+    --s-line: #e4e4e7;
+    --s-ink: #09090b;
+    --s-ink-2: #52525b;
+    --s-ink-3: #8b8b94;
+    --s-faint: #efeff1;
+    --s-side: #f7f7f7;
+    --s-side-active: #e5e7eb;
+    --s-brand: #258f67;
+    --s-btn: #686ef8;
+    --s-link: #494fea;
+    --s-focus: #686ef8;
+    --s-btn-radius: 6px;
+    --s-radius: 8px;
+  }
+  .shot-page[data-brand="tg"] .shot-side-active {
+    box-shadow: inset 3px 0 0 var(--s-brand);
+  }
+  /* A sign-up page on the provider's marketing site. */
+  .shot-page[data-site] {
+    --s-bg: #ffffff;
+  }
+
+  .shot-head {
+    display: flex;
+    min-height: 2.75rem;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 0.75rem;
+    border-bottom: 1px solid var(--s-line);
+    background: var(--s-head);
+    color: var(--s-head-ink);
+    padding: 0 0.875rem;
+  }
+  .shot-page[data-brand="aws"] .shot-head {
+    border-bottom: 0;
+  }
+  .shot-logo {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    font-weight: 800;
+    font-size: 0.95rem;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+  .shot-logo-mark {
+    display: block;
+    width: 1.1rem;
+    height: 1.1rem;
+    border-radius: 0.3rem;
+    background: var(--s-brand);
+  }
+  .shot-head-fill {
+    flex: 1;
+  }
+  .shot-head-search {
+    display: none;
+    height: 1.75rem;
+    max-width: 18rem;
+    flex: 1;
+    align-items: center;
+    border-radius: 0.4rem;
+    background: color-mix(in srgb, var(--s-head-ink) 12%, transparent);
+    padding: 0 0.6rem;
+    color: color-mix(in srgb, var(--s-head-ink) 60%, transparent);
+    font-size: 0.75rem;
+  }
+  .shot-head-item {
+    color: color-mix(in srgb, var(--s-head-ink) 80%, transparent);
+    font-size: 0.75rem;
+    white-space: nowrap;
+  }
+  .shot-avatar {
+    display: grid;
+    width: 1.6rem;
+    height: 1.6rem;
+    place-items: center;
+    border-radius: 9999px;
+    background: color-mix(in srgb, var(--s-head-ink) 14%, transparent);
+    font-size: 0.65rem;
+    font-weight: 700;
+  }
+
+  .shot-body {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+  }
+  .shot-side {
+    display: none;
+    width: 11.5rem;
+    flex-shrink: 0;
+    flex-direction: column;
+    gap: 0.125rem;
+    border-right: 1px solid var(--s-line);
+    background: var(--s-side);
+    padding: 0.75rem 0.5rem;
+    color: var(--s-side-ink);
+  }
+  .shot-side-title {
+    padding: 0.5rem 0.5rem 0.25rem;
+    color: var(--s-ink-3);
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .shot-side-item {
+    border-radius: 0.375rem;
+    padding: 0.32rem 0.5rem;
+    white-space: nowrap;
+  }
+  .shot-side-active {
+    background: var(--s-side-active);
+    color: var(--s-ink);
+    font-weight: 600;
+    box-shadow: inset 3px 0 0 var(--s-brand);
+  }
+  .shot-page[data-brand="aws"] .shot-side-active {
+    box-shadow: none;
+    color: var(--s-link);
+  }
+  .shot-main {
+    display: flex;
+    min-width: 0;
+    flex: 1;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 1rem;
+  }
+  .shot-crumbs {
+    color: var(--s-link);
+    font-size: 0.72rem;
+  }
+  .shot-crumbs span {
+    color: var(--s-ink-3);
+  }
+  .shot-h1 {
+    margin: 0;
+    color: var(--s-ink);
+    font-size: 1.15rem;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+  .shot-h2 {
+    margin: 0;
+    color: var(--s-ink);
+    font-size: 0.9rem;
+    font-weight: 700;
+  }
+  .shot-muted {
+    color: var(--s-ink-2);
+  }
+  .shot-small {
+    color: var(--s-ink-3);
+    font-size: 0.7rem;
+  }
+  .shot-link {
+    color: var(--s-link);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .shot-mono {
+    font-family: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.72rem;
+    overflow-wrap: anywhere;
+  }
+
+  .shot-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    border: 1px solid var(--s-line);
+    border-radius: var(--s-radius);
+    background: var(--s-card);
+    padding: 0.875rem;
+  }
+  .shot-page[data-brand="aws"] .shot-card {
+    border: 0;
+    box-shadow: 0 1px 1px #0018331f, 0 1px 8px 2px #0018331f;
+  }
+  .shot-row-split {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .shot-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .shot-kv {
+    display: grid;
+    grid-template-columns: minmax(6rem, max-content) minmax(0, 1fr);
+    gap: 0.3rem 0.875rem;
+    align-items: baseline;
+  }
+  .shot-kv dt {
+    color: var(--s-ink-3);
+  }
+  .shot-kv dd {
+    margin: 0;
+    min-width: 0;
+  }
+
+  .shot-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.3rem;
+    border-radius: var(--s-btn-radius);
+    background: var(--s-btn);
+    padding: 0.38rem 0.85rem;
+    color: var(--s-btn-ink);
+    font-weight: 650;
+    white-space: nowrap;
+  }
+  .shot-btn-secondary {
+    border: 1px solid var(--s-line);
+    background: var(--s-card);
+    color: var(--s-ink);
+  }
+  .shot-page[data-brand="aws"] .shot-btn-secondary {
+    border: 2px solid var(--s-link);
+    color: var(--s-link);
+  }
+  .shot-btn-link {
+    background: transparent;
+    padding: 0.38rem 0.25rem;
+    color: var(--s-link);
+  }
+
+  .shot-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+  .shot-label {
+    color: var(--s-ink);
+    font-weight: 650;
+  }
+  .shot-input {
+    display: flex;
+    min-height: 1.95rem;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    border: 1px solid #b9c0cc;
+    border-radius: 6px;
+    background: var(--s-input);
+    padding: 0.25rem 0.6rem;
+    color: var(--s-ink);
+    overflow-wrap: anywhere;
+  }
+  .shot-page[data-brand="aws"] .shot-input {
+    border-radius: 8px;
+    border-color: #8c8c94;
+  }
+  .shot-placeholder {
+    color: var(--s-ink-3);
+  }
+  .shot-hint {
+    color: var(--s-ink-3);
+    font-size: 0.7rem;
+  }
+  .shot-chev {
+    flex-shrink: 0;
+    color: var(--s-ink-3);
+  }
+
+  .shot-choice {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.45rem;
+  }
+  .shot-radio,
+  .shot-check {
+    position: relative;
+    display: block;
+    width: 0.9rem;
+    height: 0.9rem;
+    flex-shrink: 0;
+    margin-top: 0.15rem;
+    border: 1.5px solid #8a93a3;
+    border-radius: 9999px;
+    background: #ffffff;
+  }
+  .shot-check {
+    border-radius: 0.2rem;
+  }
+  .shot-on {
+    border-color: var(--s-focus);
+    background: var(--s-focus);
+    box-shadow: inset 0 0 0 2.5px #ffffff;
+  }
+  .shot-check.shot-on {
+    box-shadow: none;
+  }
+  .shot-check.shot-on::after {
+    position: absolute;
+    inset: 0.08rem 0.24rem 0.2rem;
+    border: solid #ffffff;
+    border-width: 0 2px 2px 0;
+    content: "";
+    transform: rotate(45deg);
+  }
+
+  .shot-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .shot-table th {
+    border-bottom: 1px solid var(--s-line);
+    padding: 0.35rem 0.5rem;
+    color: var(--s-ink-2);
+    font-weight: 650;
+    text-align: left;
+  }
+  .shot-table td {
+    border-bottom: 1px solid var(--s-line);
+    padding: 0.45rem 0.5rem;
+  }
+
+  .shot-notice {
+    border-left: 3px solid #2b8a3e;
+    border-radius: var(--s-radius);
+    background: #ecf8ef;
+    padding: 0.6rem 0.75rem;
+    color: #1f5f2c;
+  }
+  .shot-notice[data-tone="warn"] {
+    border-color: #d98a00;
+    background: #fff6e0;
+    color: #6b4500;
+  }
+  .shot-notice[data-tone="info"] {
+    border-color: var(--s-link);
+    background: color-mix(in srgb, var(--s-link) 8%, #ffffff);
+    color: var(--s-ink);
+  }
+
+  /* Grey bars standing in for text that doesn't matter here. */
+  .shot-faint {
+    display: block;
+    height: 0.55rem;
+    border-radius: 9999px;
+    background: var(--s-faint);
+  }
+
+  /* A dialog over the dimmed page: the dialog sets the height, the page
+     behind fills it and is cut off, as in a real screenshot. */
+  .shot-modal-behind {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .shot-modal-wrap {
+    position: relative;
+    z-index: 5;
+    display: flex;
+    flex: 1;
+    align-items: flex-start;
+    justify-content: center;
+    background: #1d243366;
+    padding: 1.25rem 0.75rem;
+  }
+  .shot-modal {
+    display: flex;
+    width: 100%;
+    max-width: 27rem;
+    flex-direction: column;
+    gap: 0.7rem;
+    border-radius: calc(var(--s-radius) + 2px);
+    background: var(--s-card);
+    padding: 1rem;
+    box-shadow: 0 12px 40px #0000003d;
+  }
+  .shot-modal-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.95rem;
+    font-weight: 700;
+  }
+  .shot-modal-foot {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.5rem;
+    border-top: 1px solid var(--s-line);
+    padding-top: 0.7rem;
+  }
+
+  /* A centred sign-up form on a marketing page. */
+  .shot-signup {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+    gap: 1.5rem;
+    padding: 1.25rem 1rem;
+  }
+  .shot-signup-pitch {
+    display: none;
+    max-width: 14rem;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+  .shot-signup-pitch strong {
+    font-size: 1.3rem;
+    line-height: 1.2;
+  }
+  .shot-signup-form {
+    display: flex;
+    width: 100%;
+    max-width: 19rem;
+    flex-direction: column;
+    gap: 0.6rem;
+    border: 1px solid var(--s-line);
+    border-radius: var(--s-radius);
+    background: var(--s-card);
+    padding: 1rem;
+  }
+
+  /* A provider's mark in its brand colours (guides list, guide title). */
+  .shot-tile {
+    display: grid;
+    width: 2.75rem;
+    height: 2.75rem;
+    flex-shrink: 0;
+    place-items: center;
+    border-radius: 0.875rem;
+    color: #ffffff;
+    font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  .shot-tile-sm {
+    width: 2rem;
+    height: 2rem;
+    border-radius: 0.625rem;
+  }
+  .shot-tile[data-brand="b2"] {
+    background: #e21e29;
+  }
+  .shot-tile[data-brand="aws"] {
+    background: #0f1b2a;
+    color: #ff9900;
+  }
+  .shot-tile[data-brand="cf"] {
+    background: #f6821f;
+  }
+  .shot-tile[data-brand="tg"] {
+    background: #09090b;
+    color: #4ed6a4;
+  }
+
+  /* ---- annotations ---- */
+  .shot-mark {
+    position: relative;
+    border-radius: 0.4rem;
+    box-shadow:
+      0 0 0 2px var(--s-mark),
+      0 0 0 5px color-mix(in oklch, var(--s-mark) 22%, transparent);
+  }
+  .shot-mark-block {
+    display: block;
+  }
+  /* Wraps a long key or address instead of running out of its card. */
+  .shot-mark-inline {
+    display: inline-flex;
+    max-width: 100%;
+    vertical-align: middle;
+  }
+  .shot-mark-inline > :first-child {
+    min-width: 0;
+  }
+  /* Room for the number, so it never covers the end of a value. */
+  .shot-mark-inline > :first-child:not(.shot-btn) {
+    padding-inline: 0.25rem 0.9rem;
+  }
+  .shot-mark-inline:has(> .shot-badge-start) > :first-child:not(.shot-btn) {
+    padding-inline: 0.9rem 0.25rem;
+  }
+  .shot-badge {
+    position: absolute;
+    top: -0.6rem;
+    right: -0.6rem;
+    z-index: 3;
+    display: grid;
+    width: 1.25rem;
+    height: 1.25rem;
+    place-items: center;
+    border-radius: 9999px;
+    background: var(--s-mark);
+    color: #ffffff;
+    font-family: var(--font-sans);
+    font-size: 0.68rem;
+    font-weight: 700;
+    line-height: 1;
+    box-shadow: 0 0 0 2px #ffffff;
+  }
+  .shot-badge-start {
+    right: auto;
+    left: -0.6rem;
+  }
+
+  /* Wider screenshots show the console's sidebar and the marketing page's pitch. */
+  @container shot (min-width: 34rem) {
+    .shot-side {
+      display: flex;
+    }
+    .shot-signup-pitch {
+      display: flex;
+    }
+    .shot-head-search {
+      display: flex;
+    }
+    .shot-main {
+      padding: 1.25rem 1.5rem;
+    }
+  }
+  @container shot (max-width: 26rem) {
+    .shot-page {
+      font-size: 11.5px;
+    }
+    .shot-hide-narrow {
+      display: none;
+    }
+  }
+}
+
+/* ---- the installed app's window ----
+ * No scrollbar down the side of the window, like a native app (the wheel,
+ * trackpad and keys still scroll). Browser tabs keep theirs. */
+@media (display-mode: standalone), (display-mode: window-controls-overlay), (display-mode: fullscreen) {
+  html {
+    scrollbar-width: none;
+  }
+  html::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* The title bar of the installed desktop window (manifest display_override:
+ * window-controls-overlay): the screens start under it, and .titlebar
+ * (app/[locale]/layout.tsx) is the part the window is dragged by. */
+.titlebar {
+  display: none;
+}
+@media (display-mode: window-controls-overlay) {
+  :root {
+    --safe-top: max(env(safe-area-inset-top, 0px), env(titlebar-area-height, 0px));
+  }
+  .titlebar {
+    display: block;
+    position: fixed;
+    z-index: 20;
+    top: env(titlebar-area-y, 0px);
+    left: env(titlebar-area-x, 0px);
+    width: env(titlebar-area-width, 100%);
+    height: env(titlebar-area-height, 0px);
+    background: var(--paper);
+    -webkit-app-region: drag;
+    app-region: drag;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+  .breathe,
+  .otp-caret {
+    animation: none;
+  }
+  .bar-indeterminate {
+    width: 100%;
+    opacity: 0.45;
+    animation: none;
+  }
+}

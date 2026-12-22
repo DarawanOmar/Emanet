@@ -1,0 +1,14 @@
+.git
+.env*
+**/node_modules
+.next
+agent/dist
+worker/dist
+lib/generated
+*.tsbuildinfo
+next-env.d.ts
+docs
+README.md
+Dockerfile
+docker-compose*.yml
+docker

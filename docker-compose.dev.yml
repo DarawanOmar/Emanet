@@ -1,0 +1,33 @@
+# Local development only: services this PC doesn't run itself.
+# MySQL runs on your own machine. Production uses the real B2 bucket and SMTP server.
+#
+#   pnpm dev:services         # docker compose -f docker-compose.dev.yml up -d
+#   pnpm dev:bucket           # creates the local bucket once
+#
+# S3 (SeaweedFS)  http://localhost:8333   access key / secret: see docker/seaweedfs-s3.json
+# Mail (Mailpit)  http://localhost:8025   SMTP on localhost:1025, catches every email
+
+name: emanet-dev
+
+services:
+  s3:
+    # MinIO no longer publishes community images; SeaweedFS speaks the same S3 API
+    # (multipart uploads, presigned URLs, Content-MD5) and is a good local stand-in for B2.
+    image: chrislusf/seaweedfs:4.57
+    command: server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -volume.max=10
+    ports:
+      - "8333:8333"
+    volumes:
+      - s3-data:/data
+      - ./docker/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+    restart: unless-stopped
+
+  mail:
+    image: axllent/mailpit:v1.27
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    restart: unless-stopped
+
+volumes:
+  s3-data:

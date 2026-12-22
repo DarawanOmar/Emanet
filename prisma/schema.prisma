@@ -1,0 +1,474 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+enum ServerEnvironment {
+  PRODUCTION
+  STAGING
+  DEVELOPMENT
+  OTHER
+}
+
+enum StorageProvider {
+  B2
+  S3
+  R2
+  OTHER
+}
+
+enum StorageStatus {
+  UNTESTED
+  OK
+  FAILED
+}
+
+enum SourceType {
+  MYSQL
+  POSTGRES
+  DIRECTORY
+}
+
+enum ScheduleFrequency {
+  DAILY
+  WEEKLY
+  MONTHLY
+  CUSTOM
+}
+
+enum RetentionMode {
+  /// Keep backups for `retentionValue` days.
+  DAYS
+  /// Keep the last `retentionValue` verified backups.
+  COUNT
+  /// Keep only the latest verified backup.
+  LATEST
+}
+
+enum JobKind {
+  BACKUP
+  RESTORE
+}
+
+enum JobTrigger {
+  SCHEDULE
+  MANUAL
+  RETRY
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELED
+}
+
+/// The backup lifecycle (docs/plan.md). A restore goes PREPARE → TRANSFER
+/// (download) → VERIFY (checksum) → RESTORE.
+enum JobStage {
+  PREPARE
+  CREATE
+  PROTECT
+  TRANSFER
+  VERIFY
+  RESTORE
+}
+
+enum ArtifactStatus {
+  /// Parts are being uploaded; not usable yet.
+  UPLOADING
+  /// Uploaded and checked: a usable restore point.
+  VERIFIED
+  /// Uploaded but the check failed; never offered for restore.
+  MISMATCH
+  /// A check found it gone from storage (or changed), or it could never be checked (verifiedAt is empty).
+  MISSING
+  /// Removed from storage (retention or by hand).
+  DELETED
+}
+
+enum NotificationKind {
+  /// A backup failed and no retry is coming.
+  BACKUP_FAILED
+  BACKUP_SUCCEEDED
+  RESTORE_FAILED
+  RESTORE_SUCCEEDED
+  AGENT_OFFLINE
+  /// An agent that was reported offline checks in again.
+  AGENT_ONLINE
+  /// A storage check failed, a backup went missing, or a delete was refused.
+  STORAGE_ERROR
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  /// Gave up after several tries, or there was nobody to send it to.
+  FAILED
+}
+
+enum RestoreMode {
+  /// Restore into a new database / directory next to the original (default, safe).
+  NEW_TARGET
+  /// Replace the original, after saving a safety copy of it.
+  OVERWRITE
+  /// Restore into a temporary database / directory, check it, and remove it.
+  TEST
+}
+
+enum LogLevel {
+  INFO
+  WARN
+  ERROR
+}
+
+enum ActorType {
+  USER
+  AGENT
+  SYSTEM
+}
+
+/// The owner. The first account is created on the setup screen; after that
+/// sign-up is closed.
+model User {
+  id             String   @id @default(cuid())
+  name           String
+  email          String   @unique
+  passwordHash   String
+  /// Bumped when the password changes, so every older session stops working.
+  sessionVersion Int      @default(0)
+
+  /// Two-factor sign-in (TOTP). The secret (base32) is sealed with
+  /// APP_ENCRYPTION_KEY; it is only in use once totpEnabledAt is set.
+  totpSecretEnc  String?   @db.Text
+  totpEnabledAt  DateTime?
+  /// The last 30-second step a code was accepted for, so a code works once.
+  totpLastStep   Int?
+  /// SHA-256 of each unused recovery code (string[]); one is removed when used.
+  recoveryCodes  Json?
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  pushSubscriptions PushSubscription[]
+}
+
+/// A browser or phone that gets alerts as push notifications (Web Push).
+/// Deleted when the device turns them off, signs out, or the push service
+/// says the endpoint is gone.
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The push service's URL for this device (FCM, Mozilla, Apple, Windows).
+  endpoint  String   @unique @db.VarChar(700)
+  p256dh    String   @db.VarChar(255)
+  auth      String   @db.VarChar(255)
+  /// The app's language on that device: its notifications are written in it.
+  locale    String   @default("en") @db.VarChar(8)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+model Server {
+  id                String            @id @default(cuid())
+  name              String
+  environment       ServerEnvironment @default(PRODUCTION)
+  notes             String?           @db.Text
+  /// Reported by the agent.
+  hostname          String?
+  os                String?
+  arch              String?
+  agentVersion      String?
+  ipAddress         String?
+  diskFreeBytes     BigInt?
+  enrolledAt        DateTime?
+  lastSeenAt        DateTime?
+  /// When the "agent offline" email went out; cleared when the agent is back.
+  offlineNotifiedAt DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  enrollments EnrollmentToken[]
+  credentials AgentCredential[]
+  policies    BackupPolicy[]
+  jobs        Job[]
+}
+
+/// Short-lived, single-use token in the install command. Only its SHA-256 is stored.
+model EnrollmentToken {
+  id        String    @id @default(cuid())
+  serverId  String
+  server    Server    @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique @db.Char(64)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([serverId])
+}
+
+/// The agent's long-lived bearer token. Only its SHA-256 is stored; revoking it
+/// cuts the agent off at once.
+model AgentCredential {
+  id         String    @id @default(cuid())
+  serverId   String
+  server     Server    @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique @db.Char(64)
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+
+  @@index([serverId])
+}
+
+/// An S3-compatible bucket (Backblaze B2 first). The secret key is encrypted with
+/// APP_ENCRYPTION_KEY and never leaves the app: agents get presigned URLs.
+model StorageConnection {
+  id             String          @id @default(cuid())
+  name           String
+  provider       StorageProvider
+  endpoint       String
+  region         String
+  bucket         String
+  /// Folder inside the bucket every object key starts with ("" or "backups/").
+  prefix         String          @default("")
+  forcePathStyle Boolean         @default(false)
+  accessKeyId    String
+  secretKeyEnc   String          @db.Text
+  status         StorageStatus   @default(UNTESTED)
+  lastCheckedAt  DateTime?
+  lastError      String?         @db.Text
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  policies  BackupPolicy[]
+  artifacts Artifact[]
+}
+
+/// What to back up on which server, when, where to, and how long to keep it.
+model BackupPolicy {
+  id               String            @id @default(cuid())
+  name             String
+  serverId         String
+  server           Server            @relation(fields: [serverId], references: [id], onDelete: Restrict)
+  storageId        String
+  storage          StorageConnection @relation(fields: [storageId], references: [id], onDelete: Restrict)
+  sourceType       SourceType
+
+  /// MYSQL / POSTGRES: one database per policy, dumped without CREATE
+  /// DATABASE (and, for PostgreSQL, without owners and grants), so it
+  /// restores under any name.
+  dbHost           String?
+  dbPort           Int?
+  dbUser           String?
+  dbPasswordEnc    String?           @db.Text
+  dbName           String?
+
+  /// DIRECTORY: absolute path on the server, and glob patterns to leave out.
+  sourcePath       String?           @db.VarChar(1024)
+  /// string[]
+  excludes         Json?
+
+  frequency        ScheduleFrequency @default(DAILY)
+  /// "HH:mm" in `timezone` (DAILY, WEEKLY, MONTHLY).
+  scheduleTime     String            @default("02:00")
+  /// 0 = Sunday … 6 = Saturday (WEEKLY).
+  weekday          Int?
+  /// 1–28 (MONTHLY).
+  monthDay         Int?
+  /// Always set: derived from the fields above, or typed in for CUSTOM.
+  cron             String
+  timezone         String
+
+  compressionLevel Int               @default(6)
+  encrypt          Boolean           @default(true)
+  passphraseEnc    String?           @db.Text
+
+  retentionMode    RetentionMode     @default(DAYS)
+  retentionValue   Int               @default(30)
+  /// Expired backups are deleted by the worker only while this is on.
+  autoClean        Boolean           @default(false)
+
+  paused           Boolean           @default(false)
+  nextRunAt        DateTime?
+  lastRunAt        DateTime?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  jobs      Job[]
+  artifacts Artifact[]
+
+  @@index([paused, nextRunAt])
+  @@index([serverId])
+}
+
+/// One run on an agent: a backup, or a restore of an artifact. The table is the
+/// queue: agents claim QUEUED jobs for their server.
+model Job {
+  id               String       @id @default(cuid())
+  kind             JobKind
+  trigger          JobTrigger
+  status           JobStatus    @default(QUEUED)
+  stage            JobStage?
+  policyId         String
+  policy           BackupPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  serverId         String
+  server           Server       @relation(fields: [serverId], references: [id], onDelete: Cascade)
+
+  /// RESTORE: the backup to restore, where to, and how.
+  sourceArtifactId String?
+  sourceArtifact   Artifact?    @relation("RestoreSource", fields: [sourceArtifactId], references: [id], onDelete: SetNull)
+  restoreMode      RestoreMode?
+  /// The database name or folder path written to (empty for TEST: the agent picks a temporary one).
+  restoreTarget    String?      @db.VarChar(1024)
+  /// MySQL / PostgreSQL account for the restore, when not the policy's (its
+  /// password is sealed, and cleared as soon as the job ends).
+  restoreDbUser    String?      @db.VarChar(80)
+  restoreDbPassEnc String?      @db.Text
+  /// OVERWRITE: where the agent saved what was there before (a dump file or a renamed folder).
+  safetyCopy       String?      @db.VarChar(1024)
+  /// What a finished restore reported: where, how much, what it checked.
+  result           Json?
+
+  /// BACKUP: what it backs up, written down when it starts (lib/server/source.ts).
+  source           Json?
+
+  attempt          Int          @default(1)
+  maxAttempts      Int          @default(3)
+  /// Not claimed before this (retries back off).
+  runAfter         DateTime     @default(now())
+  /// The schedule slot this run belongs to (SCHEDULE trigger).
+  scheduledFor     DateTime?
+  bytesDone        BigInt       @default(0)
+  bytesTotal       BigInt?
+  cancelRequested  Boolean      @default(false)
+  error            String?      @db.Text
+  requestedById    String?
+
+  claimedAt        DateTime?
+  heartbeatAt      DateTime?
+  finishedAt       DateTime?
+  createdAt        DateTime     @default(now())
+
+  events   JobEvent[]
+  artifact Artifact?  @relation("JobArtifact")
+
+  @@index([serverId, status, runAfter])
+  @@index([policyId, status])
+  @@index([status, createdAt])
+  @@index([createdAt])
+}
+
+/// A job's log, line by line.
+model JobEvent {
+  id      BigInt    @id @default(autoincrement())
+  jobId   String
+  job     Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  at      DateTime  @default(now())
+  level   LogLevel  @default(INFO)
+  stage   JobStage?
+  message String    @db.Text
+
+  @@index([jobId, id])
+}
+
+/// A backup file in storage: a restore point once VERIFIED.
+model Artifact {
+  id         String            @id @default(cuid())
+  jobId      String?           @unique
+  job        Job?              @relation("JobArtifact", fields: [jobId], references: [id], onDelete: SetNull)
+  policyId   String
+  policy     BackupPolicy      @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  storageId  String
+  storage    StorageConnection @relation(fields: [storageId], references: [id], onDelete: Restrict)
+
+  /// What it was made from: the policy may point elsewhere by now (lib/server/source.ts).
+  source     Json?
+  objectKey  String            @db.VarChar(1024)
+  /// Multipart upload id until storage has put the parts together; aborted if the job fails.
+  uploadId   String?           @db.VarChar(1024)
+  /// Set by versioned buckets (B2 always): deleting this exact version frees the space.
+  versionId  String?           @db.VarChar(255)
+  etag       String?
+  size       BigInt
+  sha256     String            @db.Char(64)
+  partSize   Int
+  partCount  Int
+  /// Base64 MD5 of each part, in order (string[]).
+  partMd5s   Json
+  /// "sql.gz", "tar.gz", plus ".enc" when encrypted.
+  format     String
+  encrypted  Boolean
+  status     ArtifactStatus    @default(UPLOADING)
+  verifiedAt DateTime?
+  /// When storage last confirmed the file is still there at its size (the worker asks daily).
+  checkedAt  DateTime?
+  deletedAt  DateTime?
+  createdAt  DateTime          @default(now())
+
+  restores Job[] @relation("RestoreSource")
+
+  @@index([policyId, status, createdAt])
+  @@index([storageId, status])
+  @@index([status, checkedAt])
+}
+
+/// Who did what: sign-ins, changes to servers, storage and policies, restores,
+/// deletions. Rows are only ever added.
+model AuditEvent {
+  id         BigInt    @id @default(autoincrement())
+  at         DateTime  @default(now())
+  actorType  ActorType
+  actorId    String?
+  actorName  String?
+  /// e.g. "storage.create", "server.revoke", "artifact.delete"
+  action     String
+  targetType String?
+  targetId   String?
+  targetName String?
+  details    Json?
+  ip         String?
+
+  @@index([at])
+  @@index([targetType, targetId])
+}
+
+/// The email outbox. A row is added where something happens (a run fails, an
+/// agent goes quiet); the worker sends it, so a slow or broken mail server
+/// never holds up a backup. The text is written at send time, in the language
+/// chosen under Settings.
+model Notification {
+  id        BigInt             @id @default(autoincrement())
+  kind      NotificationKind
+  status    NotificationStatus @default(PENDING)
+  /// What it's about (ids, names, the error): the email is made from it.
+  data      Json
+  /// Rows with the same key within a few hours are dropped, so a failing
+  /// bucket sends one email, not one per check.
+  dedupeKey String?            @db.VarChar(191)
+  attempts  Int                @default(0)
+  /// Not tried before this (back-off after a failed send).
+  nextTryAt DateTime           @default(now())
+  lastError String?            @db.Text
+  sentAt    DateTime?
+  createdAt DateTime           @default(now())
+
+  @@index([status, nextTryAt])
+  @@index([dedupeKey, createdAt])
+  @@index([createdAt])
+}
+
+/// App-wide settings (notifications, timezone), one JSON value per key.
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}

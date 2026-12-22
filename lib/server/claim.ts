@@ -1,0 +1,55 @@
+import { POSTGRES_MIN_AGENT, versionAtLeast, type JobSpec } from "@/lib/agent-protocol";
+import { db } from "@/lib/server/db";
+import { backupSpecFor, finishFailed, logJob } from "@/lib/server/jobs";
+import { restoreSpecFor } from "@/lib/server/restore";
+import { savedSource } from "@/lib/server/source";
+
+/**
+ * The next queued run for this server, now marked running: a backup or a
+ * restore. The agent asks only when it's idle, so a run still marked
+ * running here was cut off by an agent restart: it is failed first (and
+ * retried if it was a scheduled backup).
+ */
+export async function claimJob(serverId: string): Promise<JobSpec | null> {
+  const orphans = await db.job.findMany({ where: { serverId, status: "RUNNING" }, select: { id: true } });
+  const server = await db.server.findUnique({ where: { id: serverId }, select: { agentVersion: true } });
+  for (const orphan of orphans) {
+    await finishFailed(orphan.id, { error: "The agent restarted while this was running.", retryable: true });
+  }
+
+  for (let tries = 0; tries < 3; tries++) {
+    const now = new Date();
+    const next = await db.job.findFirst({
+      where: { serverId, status: "QUEUED", runAfter: { lte: now } },
+      orderBy: [{ runAfter: "asc" }, { createdAt: "asc" }],
+      select: { id: true, kind: true, policy: { select: { sourceType: true } }, sourceArtifact: { select: { source: true } } },
+    });
+    if (!next) return null;
+    const won = await db.job.updateMany({
+      where: { id: next.id, status: "QUEUED" },
+      data: { status: "RUNNING", stage: "PREPARE", claimedAt: now, heartbeatAt: now },
+    });
+    if (won.count !== 1) continue;
+    // An agent from before PostgreSQL support would take it for a folder: it's never handed one.
+    const sourceType = savedSource(next.sourceArtifact?.source)?.type ?? next.policy.sourceType;
+    if (sourceType === "POSTGRES" && !versionAtLeast(server?.agentVersion, POSTGRES_MIN_AGENT)) {
+      await finishFailed(next.id, {
+        error: `This server's agent (${server?.agentVersion ?? "unknown version"}) can't handle PostgreSQL; it needs ${POSTGRES_MIN_AGENT} or newer. With automatic updates on it updates itself within minutes when idle; otherwise run the install command again from the server's page.`,
+        // A scheduled backup is tried again later, by when the agent has usually updated.
+        retryable: next.kind === "BACKUP",
+      });
+      continue;
+    }
+    try {
+      const spec = next.kind === "RESTORE" ? await restoreSpecFor(next.id) : await backupSpecFor(next.id);
+      await logJob(next.id, [{ level: "INFO", stage: "PREPARE", message: "The agent picked it up." }]);
+      return spec;
+    } catch (error) {
+      await finishFailed(next.id, {
+        error: `Could not prepare the run: ${error instanceof Error ? error.message : String(error)}`,
+        retryable: false,
+      });
+    }
+  }
+  return null;
+}

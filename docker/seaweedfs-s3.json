@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "emanet-dev",
+      "credentials": [
+        {
+          "accessKey": "emanet-dev",
+          "secretKey": "emanet-dev-secret-key"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

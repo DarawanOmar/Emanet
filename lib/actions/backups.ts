@@ -1,0 +1,52 @@
+"use server";
+
+import { done, fail, type ActionResult, type Failure } from "@/lib/action-types";
+import { owner, refreshAll } from "@/lib/actions/guard";
+import { audit } from "@/lib/server/audit";
+import { db } from "@/lib/server/db";
+import { applyRetention } from "@/lib/server/retention";
+import { checkPolicyBackups } from "@/lib/server/verify";
+
+/** Deletes a policy's expired backups now (the policy page's "Delete expired"). */
+export async function deleteExpiredAction(
+  policyId: string,
+): Promise<ActionResult<{ deleted: number; freedBytes: number; failed: number; error: string | null }>> {
+  const { actor, ip } = await owner();
+  const result = await applyRetention(policyId);
+  if (!result) return fail("notFound");
+  if (result.deleted > 0 || result.failed > 0) {
+    await audit({
+      actor,
+      ip,
+      action: "retention.apply",
+      target: { type: "policy", id: policyId, name: result.policyName },
+      details: { deleted: result.deleted, freedBytes: result.freedBytes, failed: result.failed, error: result.error },
+    });
+  }
+  refreshAll();
+  const { deleted, freedBytes, failed, error } = result;
+  return done({ deleted, freedBytes, failed, error });
+}
+
+/** Looks every backup of a policy up in storage now (the policy page's "Check storage"). */
+export async function checkBackupsAction(
+  policyId: string,
+): Promise<ActionResult<{ checked: number; missing: number }>> {
+  const { actor, ip } = await owner();
+  const policy = await db.backupPolicy.findUnique({ where: { id: policyId }, select: { name: true } });
+  if (!policy) return fail("notFound");
+  const report = await checkPolicyBackups(policyId);
+  await audit({
+    actor,
+    ip,
+    action: "backups.check",
+    target: { type: "policy", id: policyId, name: policy.name },
+    details: { checked: report.checked, missing: report.missing, error: report.error },
+  });
+  refreshAll();
+  if (report.error) {
+    const failure: Failure = { ok: false, error: "storageUnreachable", vars: { message: report.error } };
+    return failure;
+  }
+  return done({ checked: report.checked, missing: report.missing });
+}

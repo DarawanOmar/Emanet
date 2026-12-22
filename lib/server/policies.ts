@@ -1,0 +1,321 @@
+import { randomBytes } from "node:crypto";
+import type { RetentionMode, SourceType } from "@/lib/generated/prisma/client";
+import { checkSchedule, nextRuns, type Frequency } from "@/lib/schedule";
+import { openSecret, sealSecret } from "@/lib/server/crypto";
+import { db } from "@/lib/server/db";
+import type { Invalid } from "@/lib/server/storage";
+
+export const SOURCE_TYPES = ["MYSQL", "POSTGRES", "DIRECTORY"] as const satisfies readonly SourceType[];
+/** The sources that are a database (host, port, user, password, name). */
+export const isDatabase = (type: SourceType) => type !== "DIRECTORY";
+export const DEFAULT_PORT: Record<Exclude<SourceType, "DIRECTORY">, number> = { MYSQL: 3306, POSTGRES: 5432 };
+export const RETENTION_MODES = ["DAYS", "COUNT", "LATEST"] as const satisfies readonly RetentionMode[];
+export const COMPRESSION_LEVELS = [1, 6, 9] as const;
+export const RETENTION_LIMITS = { DAYS: [1, 3650], COUNT: [1, 1000] } as const;
+
+/** What the policy form sends. Strings where the form has text fields. */
+export type PolicyInput = {
+  name: string;
+  serverId: string;
+  storageId: string;
+  sourceType: SourceType;
+  dbHost: string;
+  dbPort: string;
+  dbUser: string;
+  /** Empty on edit: keep the saved one. */
+  dbPassword: string;
+  dbName: string;
+  sourcePath: string;
+  /** One glob pattern per line. */
+  excludes: string;
+  frequency: Frequency;
+  time: string;
+  weekday: number;
+  monthDay: number;
+  cron: string;
+  timezone: string;
+  compressionLevel: number;
+  encrypt: boolean;
+  retentionMode: RetentionMode;
+  retentionValue: number;
+  autoClean: boolean;
+};
+
+type Checked = Omit<PolicyInput, "dbPort" | "excludes"> & {
+  dbPort: number;
+  excludes: string[];
+  cron: string;
+};
+
+const HOST = /^[A-Za-z0-9.\-:[\]]{1,255}$/;
+/** MySQL: up to 64 characters. PostgreSQL: up to 63, and no $ (the agent quotes every name). */
+export const DB_NAME: Record<Exclude<SourceType, "DIRECTORY">, RegExp> = {
+  MYSQL: /^[A-Za-z0-9_$-]{1,64}$/,
+  POSTGRES: /^[A-Za-z0-9_-]{1,63}$/,
+};
+
+export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Invalid {
+  const name = raw.name.trim();
+  if (name.length < 2 || name.length > 60) return { ok: false, error: "nameShort", field: "name" };
+  if (!raw.serverId) return { ok: false, error: "serverRequired", field: "serverId" };
+  if (!raw.storageId) return { ok: false, error: "storageRequired", field: "storageId" };
+  if (!SOURCE_TYPES.includes(raw.sourceType)) return { ok: false, error: "generic", field: "sourceType" };
+
+  const database = raw.sourceType === "DIRECTORY" ? null : raw.sourceType;
+  const dbHost = raw.dbHost.trim() || "127.0.0.1";
+  const dbPort = Number(raw.dbPort || (database ? DEFAULT_PORT[database] : 0));
+  const dbUser = raw.dbUser.trim();
+  const dbName = raw.dbName.trim();
+  const sourcePath = raw.sourcePath.trim().replace(/\/+$/, "");
+  const excludes = raw.excludes
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (database) {
+    if (!HOST.test(dbHost)) return { ok: false, error: "hostInvalid", field: "dbHost" };
+    if (!Number.isInteger(dbPort) || dbPort < 1 || dbPort > 65535) {
+      return { ok: false, error: "portInvalid", field: "dbPort" };
+    }
+    if (!dbUser || dbUser.length > 80) return { ok: false, error: "dbUserRequired", field: "dbUser" };
+    if (raw.dbPassword.length > 200) return { ok: false, error: "generic", field: "dbPassword" };
+    if (!DB_NAME[database].test(dbName)) return { ok: false, error: "dbNameInvalid", field: "dbName" };
+  } else {
+    const segments = sourcePath.split("/");
+    if (!sourcePath.startsWith("/") || sourcePath.length < 2 || sourcePath.length > 1024 || segments.includes("..")) {
+      return { ok: false, error: "pathInvalid", field: "sourcePath" };
+    }
+    if (excludes.length > 100 || excludes.some((line) => line.length > 200 || line.includes("\0"))) {
+      return { ok: false, error: "excludesInvalid", field: "excludes" };
+    }
+  }
+
+  const schedule = checkSchedule(raw, raw.timezone);
+  if (!schedule.ok) {
+    const field = schedule.error === "timezoneInvalid" ? "timezone" : raw.frequency === "CUSTOM" ? "cron" : "time";
+    return { ok: false, error: schedule.error, field };
+  }
+
+  if (!(COMPRESSION_LEVELS as readonly number[]).includes(raw.compressionLevel)) {
+    return { ok: false, error: "generic", field: "compressionLevel" };
+  }
+  if (!RETENTION_MODES.includes(raw.retentionMode)) return { ok: false, error: "generic", field: "retentionMode" };
+  let retentionValue = 1;
+  if (raw.retentionMode !== "LATEST") {
+    const [min, max] = RETENTION_LIMITS[raw.retentionMode];
+    retentionValue = Number(raw.retentionValue);
+    if (!Number.isInteger(retentionValue) || retentionValue < min || retentionValue > max) {
+      return { ok: false, error: "retentionInvalid", field: "retentionValue" };
+    }
+  }
+
+  return {
+    ok: true,
+    data: {
+      ...raw,
+      name,
+      dbHost,
+      dbPort,
+      dbUser,
+      dbName,
+      sourcePath,
+      excludes,
+      cron: schedule.cron,
+      retentionValue,
+    },
+  };
+}
+
+/**
+ * A backup passphrase: 24 characters in six groups (120 random bits), from an
+ * alphabet without look-alikes (Crockford base32), easy to copy and type.
+ */
+export function generatePassphrase() {
+  const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  const bytes = randomBytes(24);
+  const chars = Array.from(bytes, (b) => alphabet[b & 31]);
+  return Array.from({ length: 6 }, (_, i) => chars.slice(i * 4, i * 4 + 4).join("")).join("-");
+}
+
+function fields(data: Checked) {
+  const database = isDatabase(data.sourceType);
+  return {
+    name: data.name,
+    serverId: data.serverId,
+    storageId: data.storageId,
+    sourceType: data.sourceType,
+    dbHost: database ? data.dbHost : null,
+    dbPort: database ? data.dbPort : null,
+    dbUser: database ? data.dbUser : null,
+    dbName: database ? data.dbName : null,
+    sourcePath: database ? null : data.sourcePath,
+    excludes: database ? undefined : data.excludes,
+    frequency: data.frequency,
+    scheduleTime: data.time,
+    weekday: data.frequency === "WEEKLY" ? data.weekday : null,
+    monthDay: data.frequency === "MONTHLY" ? data.monthDay : null,
+    cron: data.cron,
+    timezone: data.timezone,
+    compressionLevel: data.compressionLevel,
+    encrypt: data.encrypt,
+    retentionMode: data.retentionMode,
+    retentionValue: data.retentionValue,
+    autoClean: data.autoClean,
+  };
+}
+
+async function targetsExist(serverId: string, storageId: string): Promise<Invalid | null> {
+  const [server, storage] = await Promise.all([
+    db.server.count({ where: { id: serverId } }),
+    db.storageConnection.count({ where: { id: storageId } }),
+  ]);
+  if (!server) return { ok: false, error: "serverRequired", field: "serverId" };
+  if (!storage) return { ok: false, error: "storageRequired", field: "storageId" };
+  return null;
+}
+
+const nextRunOf = (cron: string, timezone: string) => nextRuns(cron, timezone, 1)[0] ?? null;
+
+/** Returns the new passphrase (once, never again) when the policy encrypts. */
+export async function createPolicy(data: Checked) {
+  const missing = await targetsExist(data.serverId, data.storageId);
+  if (missing) return missing;
+  const passphrase = data.encrypt ? generatePassphrase() : null;
+  const policy = await db.backupPolicy.create({
+    data: {
+      ...fields(data),
+      dbPasswordEnc: isDatabase(data.sourceType) && data.dbPassword ? sealSecret(data.dbPassword) : null,
+      passphraseEnc: passphrase ? sealSecret(passphrase) : null,
+      nextRunAt: nextRunOf(data.cron, data.timezone),
+    },
+    select: { id: true, name: true },
+  });
+  return { ok: true as const, policy, passphrase };
+}
+
+/**
+ * Saves changes. The passphrase never changes once made (older backups need
+ * it); switching encryption on for the first time makes one and returns it.
+ */
+export async function updatePolicy(id: string, data: Checked) {
+  const current = await db.backupPolicy.findUnique({
+    where: { id },
+    select: { paused: true, passphraseEnc: true },
+  });
+  if (!current) return { ok: false as const, error: "notFound" as const };
+  const missing = await targetsExist(data.serverId, data.storageId);
+  if (missing) return missing;
+  const passphrase = data.encrypt && !current.passphraseEnc ? generatePassphrase() : null;
+  const policy = await db.backupPolicy.update({
+    where: { id },
+    data: {
+      ...fields(data),
+      ...(isDatabase(data.sourceType) && data.dbPassword ? { dbPasswordEnc: sealSecret(data.dbPassword) } : {}),
+      ...(!isDatabase(data.sourceType) ? { dbPasswordEnc: null } : {}),
+      ...(passphrase ? { passphraseEnc: sealSecret(passphrase) } : {}),
+      nextRunAt: current.paused ? null : nextRunOf(data.cron, data.timezone),
+    },
+    select: { id: true, name: true },
+  });
+  return { ok: true as const, policy, passphrase };
+}
+
+const policySelect = {
+  id: true,
+  name: true,
+  sourceType: true,
+  dbHost: true,
+  dbPort: true,
+  dbUser: true,
+  dbName: true,
+  dbPasswordEnc: true,
+  sourcePath: true,
+  excludes: true,
+  frequency: true,
+  scheduleTime: true,
+  weekday: true,
+  monthDay: true,
+  cron: true,
+  timezone: true,
+  compressionLevel: true,
+  encrypt: true,
+  passphraseEnc: true,
+  retentionMode: true,
+  retentionValue: true,
+  autoClean: true,
+  paused: true,
+  nextRunAt: true,
+  lastRunAt: true,
+  createdAt: true,
+  server: { select: { id: true, name: true } },
+  storage: { select: { id: true, name: true, bucket: true } },
+  _count: { select: { artifacts: { where: { status: "VERIFIED" } } } },
+} as const;
+
+/** Secrets become yes/no flags before anything reaches a screen. */
+function publicPolicy<T extends { dbPasswordEnc: string | null; passphraseEnc: string | null; excludes: unknown }>(
+  row: T,
+) {
+  const { dbPasswordEnc, passphraseEnc, excludes, ...rest } = row;
+  return {
+    ...rest,
+    excludes: Array.isArray(excludes) ? (excludes as string[]) : [],
+    hasDbPassword: !!dbPasswordEnc,
+    hasPassphrase: !!passphraseEnc,
+  };
+}
+
+export async function listPolicies() {
+  const rows = await db.backupPolicy.findMany({ select: policySelect, orderBy: { createdAt: "asc" } });
+  return rows.map(publicPolicy);
+}
+
+export type PolicyRow = Awaited<ReturnType<typeof listPolicies>>[number];
+
+export async function getPolicy(id: string) {
+  const row = await db.backupPolicy.findUnique({ where: { id }, select: policySelect });
+  return row ? publicPolicy(row) : null;
+}
+
+export async function setPaused(id: string, paused: boolean) {
+  const policy = await db.backupPolicy.findUnique({ where: { id }, select: { cron: true, timezone: true, name: true } });
+  if (!policy) return null;
+  await db.backupPolicy.update({
+    where: { id },
+    data: { paused, nextRunAt: paused ? null : nextRunOf(policy.cron, policy.timezone) },
+  });
+  return policy.name;
+}
+
+/**
+ * Refused while backups of it are still in storage (verified, or uploading):
+ * they'd lose their policy, and with it their passphrase.
+ */
+export async function deletePolicy(id: string): Promise<{ ok: true; name: string } | Invalid> {
+  const policy = await db.backupPolicy.findUnique({
+    where: { id },
+    select: { name: true, _count: { select: { artifacts: { where: { status: { in: ["VERIFIED", "UPLOADING"] } } } } } },
+  });
+  if (!policy) return { ok: false, error: "notFound" };
+  if (policy._count.artifacts > 0) return { ok: false, error: "policyHasBackups" };
+  await db.$transaction([
+    db.artifact.deleteMany({ where: { policyId: id } }),
+    db.backupPolicy.delete({ where: { id } }),
+  ]);
+  return { ok: true, name: policy.name };
+}
+
+export async function readPassphrase(id: string) {
+  const policy = await db.backupPolicy.findUnique({ where: { id }, select: { passphraseEnc: true, name: true } });
+  if (!policy?.passphraseEnc) return null;
+  return { name: policy.name, passphrase: openSecret(policy.passphraseEnc) };
+}
+
+/** Servers and storage to pick from in the policy form. */
+export async function policyChoices() {
+  const [servers, storage] = await Promise.all([
+    db.server.findMany({ select: { id: true, name: true }, orderBy: { createdAt: "asc" } }),
+    db.storageConnection.findMany({ select: { id: true, name: true, bucket: true }, orderBy: { createdAt: "asc" } }),
+  ]);
+  return { servers, storage };
+}

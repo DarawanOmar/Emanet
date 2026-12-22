@@ -1,0 +1,87 @@
+# Runs Emanet with Docker: database, web app, worker and (optional) HTTPS.
+# Settings come from .env; see "Deploy with Docker" in README.md.
+# For development, use docker-compose.dev.yml instead.
+
+name: emanet
+
+x-app: &app
+  image: emanet:local
+  init: true
+  env_file: .env
+  environment:
+    # Replaces the DATABASE_URL in .env, which is for running without Docker.
+    DATABASE_URL: mysql://emanet:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}@db:3306/emanet
+
+services:
+  db:
+    image: mysql:8.4
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_DATABASE: emanet
+      MYSQL_USER: emanet
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    volumes:
+      - db-data:/var/lib/mysql
+    healthcheck:
+      # Over TCP: during its first setup MySQL only answers on the socket.
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+    restart: unless-stopped
+
+  # Applies database changes, then exits.
+  migrate:
+    <<: *app
+    build: .
+    command: ["node_modules/.bin/prisma", "migrate", "deploy"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    <<: *app
+    ports:
+      # This machine only: Caddy (or your own proxy) serves the outside over HTTPS.
+      - "127.0.0.1:${APP_PORT:-3100}:3100"
+    depends_on: &after-migrate
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/api/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      start_interval: 3s
+    restart: unless-stopped
+
+  worker:
+    <<: *app
+    command: ["node", "worker/dist/worker.mjs"]
+    depends_on: *after-migrate
+    # It finishes what it's doing before it stops.
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  # HTTPS. Runs only with COMPOSE_PROFILES=https in .env.
+  caddy:
+    image: caddy:2
+    profiles: [https]
+    environment:
+      APP_URL: ${APP_URL:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - web
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  caddy-data:
