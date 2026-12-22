@@ -288,6 +288,8 @@ const en = {
         secret: "**Client secret**.",
         after:
           "Tap **{save}**, choose your Google account, and allow Emanet to see and manage the files it creates. If Google says it hasn't verified the app, that's your own project: click **Advanced**, then **Go to Emanet**.",
+        blocked:
+          "Did Google say **Access blocked** with **Error 403: access_denied**? Your client ID and secret are fine: the app is still in **Testing**. In Google Cloud, with the same project selected, open **Google Auth Platform**, then **Audience**, and click **Publish app** so it says **In production**. Then connect again from Emanet.",
       },
     },
     other: {

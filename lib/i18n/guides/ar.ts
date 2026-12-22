@@ -286,6 +286,8 @@ const ar: GuidesDict = {
         secret: "**Client secret**.",
         after:
           "اضغط **{save}**، واختر حساب Google، واسمح لأمانة برؤية الملفات التي ينشئها وإدارتها. إن قالت Google إنها لم تتحقق من التطبيق، فهذا مشروعك أنت: اضغط **Advanced** ثم **Go to Emanet**.",
+        blocked:
+          "هل عرضت Google رسالة **Access blocked** مع **Error 403: access_denied**؟ لا مشكلة في Client ID وClient secret: التطبيق ما زال في وضع **Testing**. في Google Cloud، والمشروع نفسه محدد، افتح **Google Auth Platform** ثم **Audience**، واضغط **Publish app** حتى تظهر **In production**. ثم أعد الربط من أمانة.",
       },
     },
     other: {

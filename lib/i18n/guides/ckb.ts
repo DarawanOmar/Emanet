@@ -286,6 +286,8 @@ const ckb: GuidesDict = {
         secret: "**Client secret**.",
         after:
           "**{save}** دابگرە، هەژماری Google ـەکەت هەڵبژێرە، و ڕێگە بە ئەمانەت بدە ئەو فایلانە ببینێت و بەڕێوەیان ببات کە خۆی دروستیان دەکات. ئەگەر Google وتی بەرنامەکەی پشتڕاست نەکردووەتەوە، ئەوە پرۆژەی خۆتە: **Advanced** دابگرە، پاشان **Go to Emanet**.",
+        blocked:
+          "Google نووسی **Access blocked** لەگەڵ **Error 403: access_denied**؟ Client ID و Client secret کێشەیان نییە: بەرنامەکە هێشتا لە **Testing** دایە. لە Google Cloud، کە هەمان پرۆژە هەڵبژێردراوە، **Google Auth Platform** بکەرەوە، پاشان **Audience**، و **Publish app** دابگرە تا **In production** بنووسێت. پاشان لە ئەمانەتەوە دیسان پەیوەستی بکە.",
       },
     },
     other: {

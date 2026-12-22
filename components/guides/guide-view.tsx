@@ -120,9 +120,14 @@ export function GuideView({
               )}
             </dl>
             {id === "drive" && (
-              <Callout tone="tip">
-                <Rich text={fmt(g.providers.drive.values.after, { save: t.storage.saveConnect })} />
-              </Callout>
+              <>
+                <Callout tone="tip">
+                  <Rich text={fmt(g.providers.drive.values.after, { save: t.storage.saveConnect })} />
+                </Callout>
+                <Callout tone="warn">
+                  <Rich text={g.providers.drive.values.blocked} />
+                </Callout>
+              </>
             )}
             {id === "other" && (
               <Callout tone="tip">
