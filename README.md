@@ -4,6 +4,11 @@ Backs up your Linux servers from one dashboard: MySQL, PostgreSQL and folders.
 Backups are scheduled, encrypted, sent to an S3-compatible bucket (B2, R2, S3),
 checked, and restorable on any of your servers.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.webp">
+  <img src="docs/images/dashboard-light.webp" alt="The Emanet dashboard: backup health, servers, stored backups, runs of the last 14 days and the next runs">
+</picture>
+
 - **Web app**: the dashboard, on port 3100
 - **Worker**: starts scheduled backups, checks storage, sends alerts
 - **Agent**: runs on each server you back up and uploads straight to the bucket
@@ -202,6 +207,11 @@ TEST_DATABASE_URL="mysql://root@127.0.0.1:3306/emanet_test" pnpm test
 | `node agent.js decrypt <file.enc> --gunzip` | Open a backup without the app |
 
 How it works inside: [`docs/plan.md`](docs/plan.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems
+[privately](https://github.com/DarawanOmar/Emanet/security/advisories/new).
 
 ## License
 
