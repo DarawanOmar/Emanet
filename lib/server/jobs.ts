@@ -263,7 +263,7 @@ async function closeWithOneCopy(jobId: string, error: string, canceled: boolean)
       stage: "VERIFY",
       message: canceled
         ? `Cancelled. The backup is already in ${kept.storage.name} and stays; it isn't copied to the other storage.`
-        : `The backup is safe in ${kept.storage.name}, but not in the other storage: ${error} It is copied there later.`,
+        : `The backup is safe in ${kept.storage.name}, but not in the other storage. It is copied there later. ${error}`,
     },
   ]);
   await dropUploads(jobId);

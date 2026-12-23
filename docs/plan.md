@@ -133,6 +133,7 @@ Status: all phases (0–5) done (2026-12-09). Deploying: [README](../README.md#d
 - **Keep rule.** It counts backups, and an expired one goes from both storages. The newest verified copy in each storage the policy uses always stays, so a storage that misses the latest backup isn't emptied. A storage that refuses a delete doesn't stop the clean-up of the other.
 - **Restores and test restores** take the copy whose storage works; the restore page links to the other one.
 - **Agents before 0.7.0** upload to the first storage only. The run's log says so, and the second copy follows once the agent has updated.
+- **Tested end to end** (2026-12-23) with the production build and worker, an agent in a Debian 12 container (PostgreSQL 15, MariaDB 10.11) and two SeaweedFS servers: agent 0.6.1 backed up to one storage, updated itself to 0.7.0, and the second copies followed; MySQL, encrypted PostgreSQL and encrypted folder backups to both; automatic test restores of all three (PostgreSQL with a `CREATEDB` account), nothing left behind; second storage stopped during a backup, copied once it was back; first storage stopped, all three restored from the second with identical data. Not with real cloud storages.
 
 ## Restore: rules the code follows (Phase 4)
 

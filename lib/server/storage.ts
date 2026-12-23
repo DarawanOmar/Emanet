@@ -241,6 +241,11 @@ export function messageOf(error: unknown) {
   if (error && typeof error === "object") {
     const e = error as { name?: string; message?: string; $metadata?: { httpStatusCode?: number } };
     const status = e.$metadata?.httpStatusCode ? ` (HTTP ${e.$metadata.httpStatusCode})` : "";
+    // No connection on any of its addresses (IPv4 and IPv6): the reason is in the list, not in the message.
+    if (error instanceof AggregateError && !e.message) {
+      const reasons = error.errors.map((one) => (one instanceof Error ? one.message : String(one)));
+      return `The storage couldn't be reached: ${[...new Set(reasons)].join(", ") || "no answer"}`.slice(0, 500);
+    }
     return `${e.name ?? "Error"}: ${e.message || "no message"}${status}`.slice(0, 500);
   }
   return String(error).slice(0, 500);
