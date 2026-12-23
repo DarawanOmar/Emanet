@@ -3,6 +3,7 @@ import type { RetentionMode, SourceType, StorageConnection, TestFrequency } from
 import { checkSchedule, nextRuns, type Frequency } from "@/lib/schedule";
 import { nextTestAfter } from "@/lib/server/auto-test";
 import { backupCounts } from "@/lib/server/backup-count";
+import { MAX_STORAGES } from "@/lib/storages";
 import { openSecret, sealSecret } from "@/lib/server/crypto";
 import { db } from "@/lib/server/db";
 import type { Invalid } from "@/lib/server/storage";
@@ -21,8 +22,8 @@ export type PolicyInput = {
   name: string;
   serverId: string;
   storageId: string;
-  /** Every backup is kept here too; empty: only in the one above. */
-  secondStorageId: string;
+  /** Every backup is kept in these too, in this order. */
+  extraStorageIds: string[];
   sourceType: SourceType;
   dbHost: string;
   dbPort: string;
@@ -69,7 +70,10 @@ export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Inv
   if (name.length < 2 || name.length > 60) return { ok: false, error: "nameShort", field: "name" };
   if (!raw.serverId) return { ok: false, error: "serverRequired", field: "serverId" };
   if (!raw.storageId) return { ok: false, error: "storageRequired", field: "storageId" };
-  if (raw.secondStorageId && raw.secondStorageId === raw.storageId) return { ok: false, error: "sameStorage", field: "secondStorageId" };
+  const extraStorageIds = Array.isArray(raw.extraStorageIds) ? raw.extraStorageIds.filter(Boolean) : [];
+  if (extraStorageIds.length >= MAX_STORAGES) return { ok: false, error: "generic", field: "storageId" };
+  const twice = extraStorageIds.findIndex((id, index) => id === raw.storageId || extraStorageIds.indexOf(id) !== index);
+  if (twice >= 0) return { ok: false, error: "sameStorage", field: `extraStorageIds.${twice}` };
   if (!SOURCE_TYPES.includes(raw.sourceType)) return { ok: false, error: "generic", field: "sourceType" };
 
   const database = raw.sourceType === "DIRECTORY" ? null : raw.sourceType;
@@ -129,6 +133,7 @@ export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Inv
     ok: true,
     data: {
       ...raw,
+      extraStorageIds,
       testDbUser,
       name,
       dbHost,
@@ -154,13 +159,14 @@ export function generatePassphrase() {
   return Array.from({ length: 6 }, (_, i) => chars.slice(i * 4, i * 4 + 4).join("")).join("-");
 }
 
+const extraStorages = (data: Checked) => data.extraStorageIds.map((storageId, index) => ({ storageId, position: index + 1 }));
+
 function fields(data: Checked) {
   const database = isDatabase(data.sourceType);
   return {
     name: data.name,
     serverId: data.serverId,
     storageId: data.storageId,
-    secondStorageId: data.secondStorageId || null,
     sourceType: data.sourceType,
     dbHost: database ? data.dbHost : null,
     dbPort: database ? data.dbPort : null,
@@ -185,7 +191,7 @@ function fields(data: Checked) {
 }
 
 type Place = Pick<StorageConnection, "provider" | "endpoint" | "bucket" | "driveAccountId">;
-/** Two connections to one bucket (or one Drive folder): a second copy there would be lost together with the first. */
+/** Two connections to one bucket (or one Drive folder): an extra copy there would be lost together with the first. */
 function samePlace(a: Place, b: Place) {
   if (a.provider === "GDRIVE" || b.provider === "GDRIVE") {
     return a.provider === b.provider && !!a.driveAccountId && a.driveAccountId === b.driveAccountId && a.bucket === b.bucket;
@@ -194,16 +200,21 @@ function samePlace(a: Place, b: Place) {
   return host(a) === host(b) && a.bucket === b.bucket;
 }
 
-async function targetsExist({ serverId, storageId, secondStorageId }: Checked): Promise<Invalid | null> {
-  const [server, storage, second] = await Promise.all([
+async function targetsExist({ serverId, storageId, extraStorageIds }: Checked): Promise<Invalid | null> {
+  const ids = [storageId, ...extraStorageIds];
+  const [server, rows] = await Promise.all([
     db.server.count({ where: { id: serverId } }),
-    db.storageConnection.findUnique({ where: { id: storageId } }),
-    secondStorageId ? db.storageConnection.findUnique({ where: { id: secondStorageId } }) : null,
+    db.storageConnection.findMany({ where: { id: { in: ids } } }),
   ]);
   if (!server) return { ok: false, error: "serverRequired", field: "serverId" };
-  if (!storage) return { ok: false, error: "storageRequired", field: "storageId" };
-  if (secondStorageId && !second) return { ok: false, error: "storageRequired", field: "secondStorageId" };
-  if (second && samePlace(storage, second)) return { ok: false, error: "sameStorage", field: "secondStorageId" };
+  const chosen: Place[] = [];
+  for (const [index, id] of ids.entries()) {
+    const field = index === 0 ? "storageId" : `extraStorageIds.${index - 1}`;
+    const storage = rows.find((row) => row.id === id);
+    if (!storage) return { ok: false, error: "storageRequired", field };
+    if (chosen.some((other) => samePlace(other, storage))) return { ok: false, error: "sameStorage", field };
+    chosen.push(storage);
+  }
   return null;
 }
 
@@ -220,6 +231,7 @@ export async function createPolicy(data: Checked) {
   const policy = await db.backupPolicy.create({
     data: {
       ...fields(data),
+      extraStorages: { create: extraStorages(data) },
       dbPasswordEnc: isDatabase(data.sourceType) && data.dbPassword ? sealSecret(data.dbPassword) : null,
       passphraseEnc: passphrase ? sealSecret(passphrase) : null,
       testDbPasswordEnc: data.testDbUser && data.testDbPassword ? sealSecret(data.testDbPassword) : null,
@@ -248,6 +260,7 @@ export async function updatePolicy(id: string, data: Checked) {
     where: { id },
     data: {
       ...fields(data),
+      extraStorages: { deleteMany: {}, create: extraStorages(data) },
       ...(isDatabase(data.sourceType) && data.dbPassword ? { dbPasswordEnc: sealSecret(data.dbPassword) } : {}),
       ...(!isDatabase(data.sourceType) ? { dbPasswordEnc: null } : {}),
       ...(passphrase ? { passphraseEnc: sealSecret(passphrase) } : {}),
@@ -299,16 +312,20 @@ const policySelect = {
   createdAt: true,
   server: { select: { id: true, name: true } },
   storage: { select: { id: true, name: true, bucket: true } },
-  secondStorage: { select: { id: true, name: true, bucket: true } },
+  extraStorages: { orderBy: { position: "asc" }, select: { storage: { select: { id: true, name: true, bucket: true } } } },
 } as const;
 
+type StorageRef = { id: string; name: string; bucket: string };
+
 /** Secrets become yes/no flags before anything reaches a screen. */
-function publicPolicy<T extends { dbPasswordEnc: string | null; passphraseEnc: string | null; testDbPasswordEnc: string | null; excludes: unknown }>(
+function publicPolicy<T extends { dbPasswordEnc: string | null; passphraseEnc: string | null; testDbPasswordEnc: string | null; excludes: unknown; storage: StorageRef; extraStorages: Array<{ storage: StorageRef }> }>(
   row: T,
 ) {
-  const { dbPasswordEnc, passphraseEnc, testDbPasswordEnc, excludes, ...rest } = row;
+  const { dbPasswordEnc, passphraseEnc, testDbPasswordEnc, excludes, extraStorages, ...rest } = row;
   return {
     ...rest,
+    /** Every storage its backups are kept in, the main one first. */
+    storages: [row.storage, ...extraStorages.map((extra) => extra.storage)],
     excludes: Array.isArray(excludes) ? (excludes as string[]) : [],
     hasDbPassword: !!dbPasswordEnc,
     hasTestDbPassword: !!testDbPasswordEnc,

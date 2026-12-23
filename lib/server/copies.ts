@@ -5,27 +5,28 @@ import { ONLINE_WINDOW_MS } from "@/lib/server/overview";
 import { downloadFor } from "@/lib/server/restore";
 
 /**
- * Policies that keep every backup in two storages. A backup run uploads its
- * file to both. When one of them has no copy of the newest backup (its upload
- * failed, or the second storage was only just chosen), a COPY run fetches the
- * good copy and uploads it to the other. The backup itself isn't made again.
+ * Policies that keep every backup in more than one storage. A backup run
+ * uploads its file to each. When one of them has no copy of the newest backup
+ * (its upload failed, the file is gone, or the storage was only just added), a
+ * COPY run fetches a good copy and uploads it there. The backup itself isn't
+ * made again.
  */
 
 const COPY_ATTEMPTS = 3;
 /** Wait after the 1st and the 2nd failed copy. */
 const COPY_DELAYS_MS = [15 * 60_000, 2 * 60 * 60_000];
 
-/** The newest backup of each policy with two storages, and which of the two have no copy of it. */
+/** The newest backup of each policy with extra storages, and which of its storages have no copy of it. */
 async function newestBackups() {
   const storage = { select: { id: true, name: true, status: true } } as const;
   const policies = await db.backupPolicy.findMany({
-    where: { paused: false, secondStorageId: { not: null } },
+    where: { paused: false, extraStorages: { some: {} } },
     orderBy: { name: "asc" },
     select: {
       id: true,
       name: true,
       storage,
-      secondStorage: storage,
+      extraStorages: { orderBy: { position: "asc" }, select: { storage } },
       server: {
         select: {
           id: true,
@@ -51,20 +52,20 @@ async function newestBackups() {
   return policies.flatMap(({ artifacts: [newest], ...policy }) => {
     if (!newest) return [];
     const mine = copies.filter((copy) => copy.jobId === newest.jobId);
-    // A copy that is on record as missing or deleted has its own story; one that arrived damaged is made again.
-    const lacking = [policy.storage, policy.secondStorage!].filter(
-      (target) => !mine.some((copy) => copy.storageId === target.id && copy.status !== "MISMATCH"),
+    // A copy that arrived damaged, was never confirmed, or is gone from storage is made again.
+    const lacking = [policy.storage, ...policy.extraStorages.map((extra) => extra.storage)].filter(
+      (target) => !mine.some((copy) => copy.storageId === target.id && copy.status !== "MISMATCH" && copy.status !== "MISSING"),
     );
     return [{ policy, newest, copies: mine, lacking }];
   });
 }
 
-/** For the overview: policies whose newest backup has been in only one storage for longer than this. */
+/** For the overview: policies whose newest backup has been without one of its copies for longer than this. */
 const LATE_MS = 6 * 60 * 60_000;
 export async function lateCopies(now = new Date()) {
   return (await newestBackups())
     .filter(({ newest, lacking }) => lacking.length > 0 && now.getTime() - newest.createdAt.getTime() > LATE_MS)
-    .map(({ policy, lacking }) => ({ id: policy.id, name: policy.name, storage: lacking[0].name }));
+    .map(({ policy, lacking }) => ({ id: policy.id, name: policy.name, storage: lacking.map((storage) => storage.name).join(", ") }));
 }
 
 /** The worker's step: queues the copies that are lacking, one per idle server. */
@@ -80,35 +81,43 @@ export async function queueMissingCopies(now = new Date()) {
       !server.lastSeenAt ||
       now.getTime() - server.lastSeenAt.getTime() > ONLINE_WINDOW_MS ||
       !versionAtLeast(server.agentVersion, COPY_MIN_AGENT) ||
-      newest.job?.cancelRequested // the owner stopped it: the next backup goes to both again
+      newest.job?.cancelRequested // the owner stopped it: the next backup goes to all of them again
     ) {
       continue;
     }
-    // A storage that's failing has its own alert, and is tested until it works again.
-    const target = lacking.find((storage) => storage.status !== "FAILED");
     const from = copies.find((copy) => copy.status === "VERIFIED" && copy.storage.status !== "FAILED");
-    if (!target || !from) continue;
-
+    if (!from) continue;
     const earlier = await db.job.findMany({
       where: { kind: "COPY", policyId: policy.id, sourceArtifact: { jobId: newest.jobId } },
       orderBy: { createdAt: "desc" },
-      take: 10,
+      take: 50,
       select: { status: true, attempt: true, finishedAt: true, storageIds: true },
     });
-    const last = earlier.find((job) => (job.storageIds as string[] | null)?.[0] === target.id);
-    let attempt = 1;
-    if (last?.status === "CANCELED") continue;
-    if (last?.status === "FAILED") {
-      if (last.attempt >= COPY_ATTEMPTS) continue;
-      if (last.finishedAt && now.getTime() - last.finishedAt.getTime() < COPY_DELAYS_MS[last.attempt - 1]) continue;
-      attempt = last.attempt + 1;
-    }
-    if (await enqueueCopy({ policyId: policy.id, serverId: server.id, artifactId: from.id, target, attempt })) {
-      queued++;
-      taken.add(server.id);
+    for (const target of lacking) {
+      // A storage that's failing has its own alert, and is tested until it works again.
+      if (target.status === "FAILED") continue;
+      const attempt = nextAttempt(
+        earlier.find((job) => (job.storageIds as string[] | null)?.[0] === target.id),
+        now,
+      );
+      if (!attempt) continue; // the next storage may still get its copy
+      if (await enqueueCopy({ policyId: policy.id, serverId: server.id, artifactId: from.id, target, attempt })) {
+        queued++;
+        taken.add(server.id);
+      }
+      break;
     }
   }
   return queued;
+}
+
+/** Which attempt is due now, after the last copy to this storage; null: none (yet). */
+function nextAttempt(last: { status: string; attempt: number; finishedAt: Date | null } | undefined, now: Date) {
+  if (last?.status === "CANCELED") return null;
+  if (last?.status !== "FAILED") return 1;
+  if (last.attempt >= COPY_ATTEMPTS) return null;
+  if (last.finishedAt && now.getTime() - last.finishedAt.getTime() < COPY_DELAYS_MS[last.attempt - 1]) return null;
+  return last.attempt + 1;
 }
 
 async function enqueueCopy(options: { policyId: string; serverId: string; artifactId: string; target: { id: string; name: string }; attempt: number }) {

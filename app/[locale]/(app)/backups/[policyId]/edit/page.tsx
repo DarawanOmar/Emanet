@@ -36,7 +36,7 @@ async function EditPolicy({ params }: Pick<PageProps<"/[locale]/backups/[policyI
     name: policy.name,
     serverId: policy.server.id,
     storageId: policy.storage.id,
-    secondStorageId: policy.secondStorage?.id ?? "",
+    extraStorageIds: policy.storages.slice(1).map((storage) => storage.id),
     sourceType: policy.sourceType,
     dbHost: policy.dbHost ?? "127.0.0.1",
     dbPort: String(policy.dbPort ?? 3306),

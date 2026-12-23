@@ -90,9 +90,11 @@ async function RestorePointScreen({ params }: Pick<PageProps<"/[locale]/restore/
                       {
                         label: t.restore.otherCopy,
                         value: point.otherCopies.map((copy) => (
-                          <Link key={copy.id} href={`/${locale}/restore/${copy.id}`} className={linkClass}>
-                            {copy.storage.name}
-                          </Link>
+                          <span key={copy.id} className="block">
+                            <Link href={`/${locale}/restore/${copy.id}`} className={linkClass}>
+                              {copy.storage.name}
+                            </Link>
+                          </span>
                         )),
                       },
                     ]

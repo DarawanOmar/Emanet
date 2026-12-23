@@ -1,5 +1,6 @@
 import type { TestFrequency } from "@/lib/generated/prisma/client";
 import { openSecret } from "@/lib/server/crypto";
+import { MAX_STORAGES } from "@/lib/storages";
 import { db } from "@/lib/server/db";
 import { ACTIVE_STATUSES } from "@/lib/server/jobs";
 import { ONLINE_WINDOW_MS } from "@/lib/server/overview";
@@ -53,8 +54,8 @@ export async function queueDueTests(now = new Date()) {
       artifacts: {
         where: { status: "VERIFIED" },
         orderBy: { createdAt: "desc" },
-        // The newest backup, and its copy in the other storage.
-        take: 2,
+        // The newest backup, and its copies in the other storages.
+        take: MAX_STORAGES,
         select: { id: true, jobId: true, storage: { select: { status: true } } },
       },
       jobs: {
@@ -70,7 +71,7 @@ export async function queueDueTests(now = new Date()) {
   let queued = 0;
   for (const policy of due) {
     const [newest] = policy.artifacts;
-    // A storage that's failing has its own alert, and would only fail the test: the other copy is used, if there is one.
+    // A storage that's failing has its own alert, and would only fail the test: another copy is used, if there is one.
     const artifact = policy.artifacts.find((copy) => (copy === newest || (copy.jobId && copy.jobId === newest.jobId)) && copy.storage.status !== "FAILED");
     if (policy.testEvery === "OFF" || taken.has(policy.serverId) || !artifact) continue;
     if (now.getTime() - policy.nextTestAt!.getTime() < PATIENCE_MS) {

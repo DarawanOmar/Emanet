@@ -61,7 +61,7 @@ enum TestFrequency {
 enum JobKind {
   BACKUP
   RESTORE
-  /// Brings a backup that is in one of its two storages to the other.
+  /// Brings a backup that is in one of its storages to another.
   COPY
 }
 
@@ -116,7 +116,7 @@ enum NotificationKind {
   AGENT_ONLINE
   /// A storage check failed, a backup went missing, or a delete was refused.
   STORAGE_ERROR
-  /// A backup is in one of its two storages, and copying it to the other failed.
+  /// A backup is safe in one storage, and copying it to another failed.
   COPY_FAILED
   /// The worker stopped (sent by the web app), and runs again.
   WORKER_DOWN
@@ -275,10 +275,23 @@ model StorageConnection {
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
 
-  policies       BackupPolicy[] @relation("MainStorage")
-  /// Policies that keep their second copy here.
-  secondPolicies BackupPolicy[] @relation("SecondStorage")
-  artifacts      Artifact[]
+  policies      BackupPolicy[]
+  /// Policies that keep an extra copy here.
+  extraPolicies PolicyStorage[]
+  artifacts     Artifact[]
+}
+
+/// A storage a policy uses besides its main one. Every backup is kept in all of them.
+model PolicyStorage {
+  policyId  String
+  policy    BackupPolicy      @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  storageId String
+  storage   StorageConnection @relation(fields: [storageId], references: [id], onDelete: Restrict)
+  /// The order the owner chose, from 1.
+  position  Int
+
+  @@id([policyId, storageId])
+  @@index([storageId])
 }
 
 /// What to back up on which server, when, where to, and how long to keep it.
@@ -288,10 +301,9 @@ model BackupPolicy {
   serverId         String
   server           Server            @relation(fields: [serverId], references: [id], onDelete: Restrict)
   storageId        String
-  storage          StorageConnection @relation("MainStorage", fields: [storageId], references: [id], onDelete: Restrict)
+  storage          StorageConnection @relation(fields: [storageId], references: [id], onDelete: Restrict)
   /// Every backup is kept here as well (lib/server/copies.ts).
-  secondStorageId  String?
-  secondStorage    StorageConnection? @relation("SecondStorage", fields: [secondStorageId], references: [id], onDelete: Restrict)
+  extraStorages    PolicyStorage[]
   sourceType       SourceType
 
   /// MYSQL / POSTGRES: one database per policy, dumped without CREATE
@@ -432,7 +444,7 @@ model JobEvent {
 /// A backup file in storage: a restore point once VERIFIED.
 model Artifact {
   id         String            @id @default(cuid())
-  /// The run that made it. A policy with two storages has one row per storage, with the same jobId and createdAt.
+  /// The run that made it. A policy with more than one storage has one row per storage, with the same jobId and createdAt.
   jobId      String?
   job        Job?              @relation("JobArtifact", fields: [jobId], references: [id], onDelete: SetNull)
   policyId   String

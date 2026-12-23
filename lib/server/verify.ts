@@ -193,7 +193,7 @@ export async function checkPolicyBackups(policyId: string, now = new Date()): Pr
 export async function testDueStorage(now = new Date()) {
   const due = await db.storageConnection.findMany({
     where: {
-      AND: { OR: [{ policies: { some: {} } }, { secondPolicies: { some: {} } }] },
+      AND: { OR: [{ policies: { some: {} } }, { extraPolicies: { some: {} } }] },
       OR: [
         { lastCheckedAt: null },
         { lastCheckedAt: { lt: new Date(now.getTime() - STORAGE_TEST_EVERY_MS) } },

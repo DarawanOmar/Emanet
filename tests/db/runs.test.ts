@@ -667,7 +667,7 @@ test("a failed test restore is alerted on, tried once more a day later, then at 
 
 test("the policy form: test restores and their account", { skip }, async () => {
   const input = {
-    name: "Shop", serverId, storageId, secondStorageId: "", sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
+    name: "Shop", serverId, storageId, extraStorageIds: [], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
     frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
     retentionMode: "DAYS" as const, retentionValue: 30, autoClean: false, testEvery: "WEEKLY" as const, testDbUser: "tester", testDbPassword: "pw",
   };
@@ -748,7 +748,7 @@ async function twoStorages(data: Partial<Prisma.BackupPolicyUncheckedCreateInput
     data: { name: "Second", provider: "OTHER", endpoint: other.url, region: "us-east-1", bucket: "good", prefix: "copies/", forcePathStyle: true, accessKeyId: "k", secretKeyEnc: app.sealSecret("s"), status: "OK" },
   });
   await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.7.0", lastSeenAt: new Date() } });
-  const { id } = await policy({ secondStorageId: second, ...data });
+  const { id } = await policy({ extraStorages: { create: { storageId: second, position: 1 } }, ...data });
   return { id, second, other };
 }
 
@@ -904,15 +904,27 @@ test("two storages: the form refuses the same place twice, and an old agent fill
     data: { name: "Same", provider: "OTHER", endpoint: `${s3.url}/`, region: "x", bucket: "good", accessKeyId: "k", secretKeyEnc: app.sealSecret("s") },
   });
   const input = {
-    name: "Shop", serverId, storageId, secondStorageId: same.id, sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
+    name: "Shop", serverId, storageId, extraStorageIds: [same.id], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
     frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
     retentionMode: "DAYS" as const, retentionValue: 30, autoClean: false, testEvery: "OFF" as const, testDbUser: "", testDbPassword: "",
   };
-  assert.deepEqual(app.checkPolicy({ ...input, secondStorageId: storageId }), { ok: false, error: "sameStorage", field: "secondStorageId" });
+  assert.deepEqual(app.checkPolicy({ ...input, extraStorageIds: [second, storageId] }), { ok: false, error: "sameStorage", field: "extraStorageIds.1" });
   const checked = app.checkPolicy(input);
   assert.ok(checked.ok);
-  assert.deepEqual(await app.createPolicy(checked.data), { ok: false, error: "sameStorage", field: "secondStorageId" });
-  assert.ok((await app.updatePolicy(id, { ...checked.data, secondStorageId: second })).ok);
+  assert.deepEqual(await app.createPolicy(checked.data), { ok: false, error: "sameStorage", field: "extraStorageIds.0" });
+  assert.deepEqual(app.checkPolicy({ ...input, extraStorageIds: [second, second] }), { ok: false, error: "sameStorage", field: "extraStorageIds.1" });
+  assert.equal(app.checkPolicy({ ...input, extraStorageIds: ["a", "b", "c", "d", "e"] }).ok, false, "five at most, the main one included");
+  const third = await app.db.storageConnection.create({
+    data: { name: "Third", provider: "OTHER", endpoint: "https://third.test", region: "x", bucket: "good", accessKeyId: "k", secretKeyEnc: app.sealSecret("s"), status: "OK" },
+  });
+  const saved = async (extraStorageIds: string[]) => {
+    assert.ok((await app.updatePolicy(id, { ...checked.data, extraStorageIds })).ok);
+    return (await app.getPolicy(id))!.storages.map((storage) => storage.id);
+  };
+  assert.deepEqual(await saved([third.id, second]), [storageId, third.id, second], "in the order chosen");
+  assert.deepEqual(await app.deleteStorage(third.id), { ok: false, error: "storageInUse" });
+  assert.deepEqual(await saved([second]), [storageId, second]);
+  assert.ok((await app.deleteStorage(third.id)).ok, "free again");
 
   await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.6.1" } });
   await backup(id);
@@ -971,4 +983,75 @@ test("two storages, with the real agent: a run with one storage down, then the c
     await rm(dir, { recursive: true, force: true });
     await other.close();
   }
+});
+
+test("three storages: one that keeps refusing doesn't hold up the others", { skip }, async () => {
+  const { id, second, other } = await twoStorages();
+  const last = await startFakeS3();
+  const { id: third } = await app.db.storageConnection.create({
+    data: { name: "Third", provider: "OTHER", endpoint: last.url, region: "us-east-1", bucket: "good", forcePathStyle: true, accessKeyId: "k", secretKeyEnc: app.sealSecret("s"), status: "OK" },
+  });
+  await app.db.policyStorage.create({ data: { policyId: id, storageId: third, position: 2 } });
+  const body = randomBytes(1000);
+
+  const full = await start(id);
+  assert.deepEqual(full.storages?.map((s) => s.id), [storageId, second, third]);
+  assert.ok((await sendTo(full.id, storageId, body, true)).ok);
+  assert.ok((await sendTo(full.id, second, body, true)).ok);
+  assert.ok((await sendTo(full.id, third, body)).ok);
+  const stored = await app.storedBackups(id);
+  assert.deepEqual([stored?.count, stored?.items[0].copies.length, stored?.bytes], [1, 3, 3000]);
+  assert.equal((await app.restore.getRestorePoint((await copiesOf(full.id))[0].id))?.otherCopies.length, 2);
+
+  // The next run reaches the first storage only; the log names the others.
+  const partly = await start(id);
+  assert.ok((await sendTo(partly.id, storageId, body, true)).ok);
+  await app.failJobFromAgent(serverId, partly.id, { error: "network down" });
+  assert.equal((await jobOf(partly.id)).status, "SUCCEEDED");
+  assert.ok(await app.db.jobEvent.findFirst({ where: { jobId: partly.id, level: "WARN", message: { contains: "not in " }, AND: { message: { contains: "Third" } } } }));
+  const late = (await app.getAlerts(new Date(Date.now() + 7 * HOUR))).find((alert) => alert.kind === "copyMissing" && alert.id === id);
+  assert.ok(late?.kind === "copyMissing" && late.storage === "Second, Third");
+
+  // Second fails: Third is next at once, not after Second's waiting time.
+  const copyTo = async () => {
+    assert.equal(await app.queueMissingCopies(), 1);
+    const copy = await app.claimJob(serverId);
+    assert.ok(copy?.kind === "COPY");
+    return copy;
+  };
+  const first = await copyTo();
+  assert.equal(first.to.id, second);
+  await app.failJobFromAgent(serverId, first.id, { error: "HTTP 503" });
+  const next = await copyTo();
+  assert.equal(next.to.id, third);
+  assert.ok((await sendTo(next.id, third, body)).ok);
+  assert.equal(await app.queueMissingCopies(), 0, "Second waits its turn");
+
+  // One that's failing goes last in a run.
+  await app.db.storageConnection.update({ where: { id: storageId }, data: { status: "FAILED" } });
+  assert.deepEqual((await start(id)).storages?.map((s) => s.id), [second, third, storageId]);
+  await other.close();
+  await last.close();
+});
+
+test("a copy that is gone from storage, or was never confirmed, is made again", { skip }, async () => {
+  const { id, second, other } = await twoStorages();
+  const spec = await start(id);
+  const body = randomBytes(1000);
+  assert.ok((await sendTo(spec.id, storageId, body, true)).ok);
+  assert.ok((await sendTo(spec.id, second, body)).ok);
+  for (const verifiedAt of [null, new Date()]) {
+    other.objects.clear();
+    await app.db.artifact.updateMany({ where: { jobId: spec.id, storageId: second }, data: { status: "MISSING", verifiedAt } });
+    assert.equal(await app.queueMissingCopies(), 1);
+    const copy = await app.claimJob(serverId);
+    assert.ok(copy?.kind === "COPY" && copy.to.id === second);
+    assert.ok((await sendTo(copy.id, second, body)).ok);
+    assert.deepEqual((await copiesOf(spec.id)).map((row) => row.status), ["VERIFIED", "VERIFIED"]);
+    assert.deepEqual([...other.objects.values()].map((object) => sha256(object.body)), [sha256(body)]);
+  }
+  // Gone everywhere: nothing to copy from.
+  await app.db.artifact.updateMany({ where: { jobId: spec.id }, data: { status: "MISSING" } });
+  assert.equal(await app.queueMissingCopies(), 0);
+  await other.close();
 });

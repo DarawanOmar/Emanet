@@ -145,7 +145,7 @@ export async function tick(now = new Date()): Promise<TickReport> {
   await step("heartbeat", () => stampAlive(now));
   const runs = await step("schedule", () => queueDueRuns(now));
   const abandoned = await step("timeouts", () => failAbandonedRuns(now));
-  const copying = await step("second copies", () => queueMissingCopies(now));
+  const copying = await step("extra copies", () => queueMissingCopies(now));
   const testing = await step("test restores", () => queueDueTests(now));
   const offline = await step("offline agents", () => flagOfflineAgents(now));
   const overdue = await step("overdue backups", () => flagOverduePolicies(now));

@@ -134,14 +134,11 @@ async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[polic
                   label: t.backups.storage,
                   value: (
                     <>
-                      {[policy.storage, policy.secondStorage].map(
-                        (storage) =>
-                          storage && (
-                            <span key={storage.id} className="block">
-                              {storage.name} · <bdi className="code">{storage.bucket}</bdi>
-                            </span>
-                          ),
-                      )}
+                      {policy.storages.map((storage) => (
+                        <span key={storage.id} className="block">
+                          {storage.name} · <bdi className="code">{storage.bucket}</bdi>
+                        </span>
+                      ))}
                     </>
                   ),
                 },
@@ -206,7 +203,7 @@ async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[polic
             locale={locale}
             stored={stored}
             timezone={timezone}
-            policy={{ id: policy.id, name: policy.name, storage: [policy.storage, policy.secondStorage].flatMap((s) => (s ? [s.name] : [])).join(" + ") }}
+            policy={{ id: policy.id, name: policy.name, storage: policy.storages.map((s) => s.name).join(" + ") }}
           />
         )}
       </div>
@@ -284,7 +281,7 @@ function StoredPanel({
                   <span className="num text-sm text-ink-3">{formatBytes(item.size)}</span>
                   {item.latest && <Pill tone="pos">{t.backups.latest}</Pill>}
                   {item.expired && <Pill tone="warn">{t.backups.expired}</Pill>}
-                  {(stored.twoStorages || item.copies.length > 1) && (
+                  {(stored.manyStorages || item.copies.length > 1) && (
                     <span className="flex flex-wrap items-center gap-x-2 text-sm text-ink-3">
                       {item.copies.map((copy) => (
                         <span key={copy.id} className="inline-flex items-center gap-1">

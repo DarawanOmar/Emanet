@@ -37,19 +37,22 @@ export function expiredIds(rule: RetentionRule, points: Point[], now = new Date(
   }
 }
 
+type UsedStorages = { storageId: string; extraStorages: Array<{ storageId: string }> };
+const storageIdsOf = (policy: UsedStorages) => [policy.storageId, ...policy.extraStorages.map((extra) => extra.storageId)];
+
 type Copy = { id: string; jobId: string | null; storageId: string; createdAt: Date; restores: unknown[] };
 
 /**
  * Which copies the policy's rule lets go. The rule counts backups, not files:
- * one kept in two storages is one backup, and goes from both. In each storage
+ * one kept in several storages is one backup, and goes from all. In each storage
  * the policy uses now, the newest verified copy stays whatever the rule says,
  * so a storage that misses the latest backup isn't emptied.
  */
-export function expiredCopies(policy: RetentionRule & { storageId: string; secondStorageId: string | null }, verified: Copy[], now = new Date()): Set<string> {
+export function expiredCopies(policy: RetentionRule & UsedStorages, verified: Copy[], now = new Date()): Set<string> {
   const points = new Map(verified.map((copy) => [backupKey(copy), { id: backupKey(copy), createdAt: copy.createdAt }]));
   const expired = expiredIds(policy, [...points.values()], now);
   const newestFirst = [...verified].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-  const kept = new Set([policy.storageId, policy.secondStorageId].map((id) => newestFirst.find((copy) => copy.storageId === id)?.id));
+  const kept = new Set(storageIdsOf(policy).map((id) => newestFirst.find((copy) => copy.storageId === id)?.id));
   return new Set(verified.filter((copy) => expired.has(backupKey(copy)) && !kept.has(copy.id) && copy.restores.length === 0).map((copy) => copy.id));
 }
 
@@ -65,7 +68,7 @@ const inUse = {
 export async function storedBackups(policyId: string, now = new Date()) {
   const policy = await db.backupPolicy.findUnique({
     where: { id: policyId },
-    select: { retentionMode: true, retentionValue: true, autoClean: true, storageId: true, secondStorageId: true },
+    select: { retentionMode: true, retentionValue: true, autoClean: true, storageId: true, extraStorages: { select: { storageId: true } } },
   });
   if (!policy) return null;
   const rows = await db.artifact.findMany({
@@ -104,8 +107,8 @@ export async function storedBackups(policyId: string, now = new Date()) {
   return {
     autoClean: policy.autoClean,
     items,
-    /** The policy keeps every backup in two storages. */
-    twoStorages: !!policy.secondStorageId,
+    /** The policy keeps every backup in more than one storage. */
+    manyStorages: policy.extraStorages.length > 0,
     count: items.filter((item) => item.status === "VERIFIED").length,
     bytes: sum(verified),
     missing: rows.length - verified.length,
@@ -129,12 +132,12 @@ export type CleanResult = {
 /**
  * Deletes a policy's expired backups from storage, oldest last. A storage
  * that refuses is left alone from then on (the connection is likely broken:
- * no point hammering it), with a storage alert; the other one is still cleaned.
+ * no point hammering it), with a storage alert; the others are still cleaned.
  */
 export async function applyRetention(policyId: string, now = new Date()): Promise<CleanResult | null> {
   const policy = await db.backupPolicy.findUnique({
     where: { id: policyId },
-    select: { name: true, retentionMode: true, retentionValue: true, storageId: true, secondStorageId: true, storage: true },
+    select: { name: true, retentionMode: true, retentionValue: true, storageId: true, extraStorages: { select: { storageId: true } }, storage: true },
   });
   if (!policy) return null;
   const verified = await db.artifact.findMany({
@@ -158,7 +161,7 @@ export async function applyRetention(policyId: string, now = new Date()): Promis
   const opened = new Map([...storages].map(([id, storage]) => [id, filesFor(storage)]));
 
   const refusing = new Set<string>();
-  /** Backups, not files: one that goes from two storages counts once. */
+  /** Backups, not files: one that goes from several storages counts once. */
   const deleted = new Set<string>();
   const failed = new Set<string>();
   try {

@@ -35,7 +35,7 @@ async function NewPolicy() {
     name: "",
     serverId: servers.length === 1 ? servers[0].id : "",
     storageId: storage.length === 1 ? storage[0].id : "",
-    secondStorageId: "",
+    extraStorageIds: [],
     sourceType: "MYSQL",
     dbHost: "127.0.0.1",
     dbPort: "3306",

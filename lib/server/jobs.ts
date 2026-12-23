@@ -242,15 +242,22 @@ export async function finishFailed(
 
 /**
  * A backup run that breaks off after one storage has its verified file is a
- * backup all the same: it succeeds, and only the second copy is still to be
+ * backup all the same: it succeeds, and only the other copies are still to be
  * made (copies.ts). False: there is no such file, or the run is over.
  */
 async function closeWithOneCopy(jobId: string, error: string, canceled: boolean) {
-  const kept = await db.artifact.findFirst({
+  const copies = await db.artifact.findMany({
     where: { jobId, status: "VERIFIED", job: { is: { kind: "BACKUP", status: "RUNNING" } } },
-    select: { size: true, policyId: true, storage: { select: { name: true } } },
+    select: { size: true, policyId: true, storageId: true, storage: { select: { name: true } }, job: { select: { storageIds: true } } },
   });
+  const [kept] = copies;
   if (!kept) return false;
+  const without = await db.storageConnection.findMany({
+    where: { id: { in: storageIdsOf(kept.job?.storageIds).filter((id) => !copies.some((copy) => copy.storageId === id)) } },
+    select: { name: true },
+  });
+  const names = (list: Array<{ name: string }>) => list.map((storage) => storage.name).join(", ");
+  const safeIn = names(copies.map((copy) => copy.storage));
   const now = new Date();
   const closed = await db.job.updateMany({
     where: { id: jobId, status: "RUNNING" },
@@ -262,8 +269,8 @@ async function closeWithOneCopy(jobId: string, error: string, canceled: boolean)
       level: "WARN",
       stage: "VERIFY",
       message: canceled
-        ? `Cancelled. The backup is already in ${kept.storage.name} and stays; it isn't copied to the other storage.`
-        : `The backup is safe in ${kept.storage.name}, but not in the other storage. It is copied there later. ${error}`,
+        ? `Cancelled. The backup is already in ${safeIn} and stays; it isn't copied to ${names(without)}.`
+        : `The backup is safe in ${safeIn}, but not in ${names(without)}. It is copied there later. ${error}`,
     },
   ]);
   await dropUploads(jobId);
@@ -421,7 +428,7 @@ export async function backupSpecFor(jobId: string): Promise<BackupJobSpec> {
           encrypt: true,
           passphraseEnc: true,
           storage: { select: { id: true, name: true, status: true } },
-          secondStorage: { select: { id: true, name: true, status: true } },
+          extraStorages: { orderBy: { position: "asc" }, select: { storage: { select: { id: true, name: true, status: true } } } },
         },
       },
       server: { select: { agentVersion: true } },
@@ -429,13 +436,14 @@ export async function backupSpecFor(jobId: string): Promise<BackupJobSpec> {
   });
   const p = job.policy;
   let storages = [p.storage];
-  if (p.secondStorage && versionAtLeast(job.server.agentVersion, COPY_MIN_AGENT)) {
-    storages.push(p.secondStorage);
-    // One that's failing goes last, so the backup is safe in the other sooner.
-    if (p.storage.status === "FAILED" && p.secondStorage.status !== "FAILED") storages = storages.reverse();
-  } else if (p.secondStorage) {
+  const extra = p.extraStorages.map((row) => row.storage);
+  if (extra.length > 0 && versionAtLeast(job.server.agentVersion, COPY_MIN_AGENT)) {
+    // Those that are failing go last, so the backup is safe in another one sooner.
+    const all = [p.storage, ...extra];
+    storages = [...all.filter((storage) => storage.status !== "FAILED"), ...all.filter((storage) => storage.status === "FAILED")];
+  } else if (extra.length > 0) {
     await logJob(jobId, [
-      { level: "WARN", message: `This server's agent uploads to one storage only; ${COPY_MIN_AGENT} or newer is needed for two. The copy in ${p.secondStorage.name} is made once the agent has updated.` },
+      { level: "WARN", message: `This server's agent uploads to one storage only; ${COPY_MIN_AGENT} or newer is needed for more. Copies for ${extra.map((storage) => storage.name).join(", ")} are made once the agent has updated.` },
     ]);
   }
   if (p.encrypt && !p.passphraseEnc) throw new Error("The policy encrypts, but it has no passphrase.");
@@ -611,8 +619,9 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
   try {
     const copies = await db.artifact.findMany({ where: { jobId: target.madeBy } });
     let artifact = copies.find((copy) => copy.storageId === storage.id) ?? null;
-    if (original && artifact?.status === "MISMATCH") {
-      // An earlier copy that arrived damaged, and was removed: this one takes its place.
+    if (original && (artifact?.status === "MISMATCH" || artifact?.status === "MISSING")) {
+      // An earlier copy that arrived damaged, was never confirmed, or is gone from storage: this one takes its place.
+      if (artifact.status === "MISSING") await files.remove(artifact).catch(() => undefined);
       await db.artifact.delete({ where: { id: artifact.id } });
       artifact = null;
     }
@@ -845,7 +854,7 @@ export async function completeUpload(serverId: string, jobId: string, body: Comp
       { level: "INFO", stage: "VERIFY", message: `Verified in ${artifact.storage.name}. This backup is a restore point.` },
     ]);
     if (!more) {
-      // What an upload to the other storage left behind, if that one failed.
+      // What uploads to the other storages left behind, if any failed.
       await dropUploads(jobId);
       if (job.kind === "BACKUP") await notifyRun(jobId, "BACKUP_SUCCEEDED");
     }

@@ -93,7 +93,7 @@ async function Backups() {
                     value: <bdi className="code">{database ? policy.dbName : policy.sourcePath}</bdi>,
                   },
                   { label: t.backups.server, value: policy.server.name },
-                  { label: t.backups.storage, value: [policy.storage, policy.secondStorage].flatMap((s) => (s ? [s.name] : [])).join(" + ") },
+                  { label: t.backups.storage, value: policy.storages.map((s) => s.name).join(" + ") },
                   { label: t.backups.frequency, value: scheduleText(t, policy) },
                 ]}
               />

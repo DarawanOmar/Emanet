@@ -105,7 +105,7 @@ export type BackupJobSpec = {
   storages?: Array<{ id: string; name: string }>;
 };
 
-/** Two storages per policy, and COPY jobs, need agents from this version on. */
+/** More than one storage per policy, and COPY jobs, need agents from this version on. */
 export const COPY_MIN_AGENT = "0.7.0";
 
 /** A backup that is in one storage, to be copied to another: downloaded, checked, and uploaded as it is. */

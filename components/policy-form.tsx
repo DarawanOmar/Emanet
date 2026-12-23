@@ -1,5 +1,6 @@
 "use client";
 
+import { MAX_STORAGES } from "@/lib/storages";
 import { useMemo, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
@@ -233,25 +234,33 @@ export function PolicyForm({
               setValues((current) => ({
                 ...current,
                 storageId: e.target.value,
-                secondStorageId: current.secondStorageId === e.target.value ? "" : current.secondStorageId,
+                extraStorageIds: current.extraStorageIds.filter((id) => id !== e.target.value),
               }))
             }
             options={storage.map((s) => ({ value: s.id, label: `${s.name} · ${s.bucket}` }))}
             error={errorFor("storageId")}
           />
-          {(storage.length > 1 || values.secondStorageId) && (
+          {/* One more than chosen, as long as there is a storage left to choose. */}
+          {Array.from({ length: Math.min(values.extraStorageIds.length + 1, storage.length - 1, MAX_STORAGES - 1) }, (_, index) => (
             <SelectField
-              label={t.backups.secondStorage}
-              hint={t.backups.secondStorageHint}
-              value={values.secondStorageId}
-              onChange={(e) => set("secondStorageId", e.target.value)}
+              key={index}
+              label={fmt(t.backups.extraStorage, { n: index + 2 })}
+              hint={index === 0 ? t.backups.extraStorageHint : undefined}
+              value={values.extraStorageIds[index] ?? ""}
+              onChange={(e) => {
+                const ids = [...values.extraStorageIds];
+                ids.splice(index, 1, ...(e.target.value ? [e.target.value] : []));
+                set("extraStorageIds", ids);
+              }}
               options={[
-                { value: "", label: t.backups.secondStorageNone },
-                ...storage.filter((s) => s.id !== values.storageId).map((s) => ({ value: s.id, label: `${s.name} · ${s.bucket}` })),
+                { value: "", label: t.backups.extraStorageNone },
+                ...storage
+                  .filter((s) => s.id !== values.storageId && !values.extraStorageIds.some((id, other) => id === s.id && other !== index))
+                  .map((s) => ({ value: s.id, label: `${s.name} · ${s.bucket}` })),
               ]}
-              error={errorFor("secondStorageId")}
+              error={errorFor(`extraStorageIds.${index}`)}
             />
-          )}
+          ))}
         </Section>
       </div>
 

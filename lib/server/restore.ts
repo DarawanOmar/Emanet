@@ -13,6 +13,7 @@ import { insideFolder, isProtectedFolder } from "@/lib/protected-folders";
 import type { Artifact, RestoreMode, SourceType, StorageConnection } from "@/lib/generated/prisma/client";
 import { openSecret, sealSecret } from "@/lib/server/crypto";
 import { backupCounts, backupKey } from "@/lib/server/backup-count";
+import { MAX_STORAGES } from "@/lib/storages";
 import { db } from "@/lib/server/db";
 import { fileLink } from "@/lib/server/file-links";
 import { ACTIVE_STATUSES, logJob, notifyRestore, type JobFailure } from "@/lib/server/jobs";
@@ -394,8 +395,8 @@ export async function restorePoints(options: { policyId?: string; perPolicy?: nu
       artifacts: {
         where: { status: "VERIFIED" },
         orderBy: { createdAt: "desc" },
-        // Each may be there twice, once per storage.
-        take: perPolicy * 2,
+        // Each may be there more than once: one copy per storage.
+        take: perPolicy * MAX_STORAGES,
         select: { ...pointSelect, storage: { select: { status: true } } },
       },
     },
@@ -458,7 +459,7 @@ export async function getRestorePoint(artifactId: string) {
     ...artifact,
     size: Number(artifact.size),
     latest: !!newest && backupKey(newest) === backupKey(artifact),
-    /** The same backup in the policy's other storage. */
+    /** The same backup in the policy's other storages. */
     otherCopies,
     source,
     /** False: the policy was edited since, and this older backup doesn't say what it was made from. */
