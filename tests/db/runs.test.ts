@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import type { Prisma } from "../../lib/generated/prisma/client";
+import { startFakeChat } from "../fake-chat";
 import { startFakeDrive } from "../fake-drive";
 import { startFakeS3 } from "../fake-s3";
 
@@ -45,6 +46,7 @@ const load = async () => ({
   ...(await import("../../lib/server/history")),
   ...(await import("../../lib/server/settings")),
   ...(await import("../../lib/server/notifications")),
+  ...(await import("../../lib/server/chat")),
   uploadResumable: (await import("../../agent/src/upload")).uploadResumable,
 });
 type App = Awaited<ReturnType<typeof load>>;
@@ -52,6 +54,7 @@ type App = Awaited<ReturnType<typeof load>>;
 let app: App;
 let s3: Awaited<ReturnType<typeof startFakeS3>>;
 let google: Awaited<ReturnType<typeof startFakeDrive>>;
+let chat: Awaited<ReturnType<typeof startFakeChat>>;
 let serverId = "";
 let storageId = "";
 let count = 0;
@@ -62,6 +65,8 @@ before(async () => {
   s3 = await startFakeS3();
   google = await startFakeDrive();
   process.env.GOOGLE_TEST_URL = google.url;
+  chat = await startFakeChat();
+  process.env.CHAT_TEST_URL = chat.url;
   app = await load();
 });
 after(async () => {
@@ -69,6 +74,7 @@ after(async () => {
   await app.db.$disconnect();
   await s3.close();
   await google.close();
+  await chat.close();
 });
 beforeEach(async () => {
   if (!url) return;
@@ -679,4 +685,54 @@ test("the policy form: test restores and their account", { skip }, async () => {
   await app.db.backupPolicy.update({ where: { id: made.id }, data: { lastTestedAt: new Date() } });
   assert.equal((await save(made.id, { testEvery: "OFF" })).nextTestAt, null);
   assert.ok((await save(made.id, { testEvery: "MONTHLY" })).nextTestAt!.getTime() > Date.now() + 29 * DAY, "tested lately");
+});
+
+test("alerts reach Slack and Telegram, and only the one that failed is retried", { skip }, async () => {
+  const hello = { subject: "Hello", lines: ["Connected"], link: "http://localhost/en" };
+  const token = `123456789:${"A".repeat(35)}`;
+  await app.saveNotificationSettings({ to: [], onFailure: true, onSuccess: false, onOffline: true, onStorage: true, locale: "en" });
+  await app.db.notification.deleteMany();
+  const stopped = { since: new Date().toISOString() } as never;
+  await app.notify("WORKER_DOWN", stopped);
+  assert.equal(await app.db.notification.count(), 0, "nobody receives it yet");
+
+  await assert.rejects(app.connectSlack("https://hooks.slack.com/services/T0/B0/gone", hello, "Open"), /Slack 404: no_service/);
+  assert.equal((await app.chatStatus()).slack, false, "a refused address isn't saved");
+  chat.updates = [
+    { message: { chat: { id: 1, first_name: "Stranger", username: "x" } } },
+    { my_chat_member: { chat: { id: -100, title: "Ops" } } },
+    { message: { chat: { id: 42, first_name: "Owner" } } },
+    { message: { chat: { id: 42, first_name: "Owner" } } },
+  ];
+  assert.deepEqual(await app.findTelegramChats(token), {
+    bot: "my_bot",
+    chats: [{ id: "42", name: "Owner" }, { id: "-100", name: "Ops" }, { id: "1", name: "Stranger @x" }],
+  });
+  await Promise.all([
+    app.connectSlack("https://hooks.slack.com/services/T0/B0/ok", hello, "Open"),
+    app.connectTelegram(token, "42", hello, "Open"),
+  ]);
+  assert.deepEqual(await app.chatStatus(), { slack: true, telegram: { bot: "my_bot", chat: "Owner" } });
+  const saved = JSON.stringify(await app.db.setting.findUnique({ where: { key: "chats" } }));
+  assert.ok(!saved.includes("hooks.slack.com") && !saved.includes("AAAA"), "secrets are sealed");
+
+  chat.slack.length = chat.telegram.length = 0;
+  chat.refuse = "Forbidden: bot was blocked by the user";
+  await app.notify("WORKER_DOWN", stopped);
+  assert.deepEqual(await app.sendPendingNotifications(), { sent: 0, failed: 0, pushed: 0 });
+  let [row] = await alertsOf("WORKER_DOWN");
+  assert.equal(row.status, "PENDING");
+  assert.deepEqual(row.delivered, ["slack"]);
+  assert.match(row.lastError!, /^Telegram 403: Forbidden/);
+  chat.refuse = "";
+  assert.equal((await app.sendPendingNotifications(new Date(Date.now() + 2 * 60_000))).sent, 1);
+  [row] = await alertsOf("WORKER_DOWN");
+  assert.equal(row.status, "SENT");
+  assert.equal(chat.slack.length, 1, "Slack got it once");
+  assert.equal(chat.telegram.length, 1);
+  assert.match(chat.slack[0].text, /worker has stopped/);
+
+  await app.disconnectChat("slack");
+  assert.deepEqual(await app.connectedChats(), ["telegram"]);
+  await app.disconnectChat("telegram");
 });

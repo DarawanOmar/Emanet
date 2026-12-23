@@ -3,13 +3,14 @@ import nodemailer, { type Transporter } from "nodemailer";
 import type { NotificationKind, Prisma } from "@/lib/generated/prisma/client";
 import { dirOf, isLocale, type Locale } from "@/lib/i18n/config";
 import { appUrl } from "@/lib/server/app-url";
+import { connectedChats, sendChat, type Chat } from "@/lib/server/chat";
 import { db } from "@/lib/server/db";
-import { dictionary, renderEmail, renderPush, renderTestEmail, type Email, type NotificationData } from "@/lib/server/emails";
+import { dictionary, renderChat, renderEmail, renderPush, renderTestEmail, type Email, type NotificationData } from "@/lib/server/emails";
 import { pushConfig, pushDeviceCount, sendPushMessages, type PushMessage } from "@/lib/server/push";
 import { getTimezone } from "@/lib/server/settings";
 
 /**
- * Alerts, by email and as push notifications. `notify()` adds a row to the
+ * Alerts: by email, in Slack and Telegram (chat.ts), and as push notifications. `notify()` adds a row to the
  * outbox where something happens; the worker sends the outbox every tick
  * (sendPendingNotifications): a push to every device that turned them on,
  * once, and the email, retried with back-off when refused. Mail goes out
@@ -117,8 +118,8 @@ export async function notify<K extends NotificationKind>(kind: K, data: Notifica
   try {
     const settings = await getNotificationSettings();
     if (!switchedOn(settings, kind)) return;
-    // Someone has to receive it: an address, or a device with push on.
-    if (settings.to.length === 0 && (await pushDeviceCount()) === 0) return;
+    // Someone has to receive it: an address, a chat, or a device with push on.
+    if (settings.to.length === 0 && (await connectedChats()).length === 0 && (await pushDeviceCount()) === 0) return;
     if (dedupeKey) {
       const recent = await db.notification.findFirst({
         where: { dedupeKey, createdAt: { gte: new Date(Date.now() - DEDUPE_WINDOW_MS) } },
@@ -229,6 +230,9 @@ async function deliver(to: string[], email: Email, key?: string) {
   await mailer().sendMail({ ...message, attachments });
 }
 
+type Channel = "email" | Chat;
+const CHAT_NAME: Record<Chat, string> = { slack: "Slack", telegram: "Telegram" };
+
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 1000);
 
 /** Same tag replaces the earlier notification: "back online" takes the place of "offline". */
@@ -257,7 +261,8 @@ async function pushAlert(row: { id: bigint; kind: NotificationKind; data: unknow
 /**
  * Sends what's due in the outbox. Each row is claimed first (its attempt
  * count goes up and its next try moves on), so two workers never send the
- * same alert. The push goes out on the first try only; the email is retried.
+ * same alert. The push goes out on the first try only; email, Slack and
+ * Telegram are retried, each until it has arrived there.
  */
 export async function sendPendingNotifications(now = new Date()) {
   const rows = await db.notification.findMany({
@@ -267,7 +272,9 @@ export async function sendPendingNotifications(now = new Date()) {
   });
   if (rows.length === 0) return { sent: 0, failed: 0, pushed: 0 };
 
-  const [settings, timezone] = await Promise.all([getNotificationSettings(), getTimezone()]);
+  const [settings, timezone, chats] = await Promise.all([getNotificationSettings(), getTimezone(), connectedChats()]);
+  /** Chats that didn't answer in this pass: the other alerts don't each wait for them too. */
+  const unreachable = new Map<Channel, Error>();
   let sent = 0;
   let failed = 0;
   let pushed = 0;
@@ -297,28 +304,55 @@ export async function sendPendingNotifications(now = new Date()) {
     const devices = attempt === 1 ? await pushAlert(row, timezone).catch(() => 0) : 0;
     pushed += devices;
 
-    if (settings.to.length === 0 || !mailConfigured()) {
-      // No email to send: done if a device got it.
+    const channels: Channel[] = [...(settings.to.length > 0 && mailConfigured() ? (["email"] as const) : []), ...chats];
+    if (channels.length === 0) {
+      // Nothing else to send: done if a device got it.
       if (devices > 0) {
         sent++;
         await markSent();
       } else {
         await giveUp(
           settings.to.length === 0
-            ? "Nobody receives it: no email addresses, and no device took the push."
-            : "Neither RESEND_API_KEY nor SMTP_URL is set, and no device took the push.",
+            ? "Nobody receives it: no email addresses, no chat, and no device took the push."
+            : "Neither RESEND_API_KEY nor SMTP_URL is set, no chat is connected, and no device took the push.",
         );
       }
       continue;
     }
-    try {
-      const email = renderEmail(row.kind, row.data as never, { locale: settings.locale, timezone, appUrl: appUrl() });
-      await deliver(settings.to, email, `notification-${row.id}`);
+
+    const delivered = new Set(Array.isArray(row.delivered) ? (row.delivered as string[]) : []);
+    const context = { locale: settings.locale, timezone, appUrl: appUrl() };
+    const problems: string[] = [];
+    await Promise.all(
+      channels
+        .filter((channel) => !delivered.has(channel))
+        .map(async (channel) => {
+          try {
+            const known = unreachable.get(channel);
+            if (known) throw known;
+            if (channel === "email") {
+              await deliver(settings.to, renderEmail(row.kind, row.data as never, context), `notification-${row.id}`);
+            } else {
+              const { content, open } = renderChat(row.kind, row.data as never, context);
+              await sendChat(channel, content, open);
+            }
+            delivered.add(channel);
+          } catch (error) {
+            if (channel !== "email" && error instanceof Error && !/ \d{3}: /.test(error.message)) unreachable.set(channel, error);
+            const why = reason(error);
+            problems.push(channel === "email" || why.startsWith(CHAT_NAME[channel]) ? why : `${CHAT_NAME[channel]}: ${why}`);
+          }
+        }),
+    );
+    const progress = { delivered: [...delivered] };
+    if (problems.length === 0) {
       sent++;
-      await markSent();
-    } catch (error) {
-      if (attempt >= MAX_ATTEMPTS) await giveUp(reason(error));
-      else await db.notification.update({ where: { id: row.id }, data: { lastError: reason(error) } });
+      await db.notification.update({ where: { id: row.id }, data: { ...progress, status: "SENT", sentAt: new Date(), lastError: null } });
+    } else {
+      const lastError = problems.join(" | ").slice(0, 1000);
+      const last = attempt >= MAX_ATTEMPTS;
+      if (last) failed++;
+      await db.notification.update({ where: { id: row.id }, data: { ...progress, lastError, ...(last ? { status: "FAILED" as const } : {}) } });
     }
   }
   return { sent, failed, pushed };
@@ -336,6 +370,13 @@ export async function sendTestEmail(
   } catch (error) {
     return { ok: false, error: "mailFailed", message: reason(error).slice(0, 300) };
   }
+}
+
+/** The message that proves a chat works, in the alerts' language. */
+export async function chatHello() {
+  const { locale } = await getNotificationSettings();
+  const t = dictionary(locale);
+  return { content: { subject: t.chats.helloTitle, lines: [t.chats.helloBody], link: `${appUrl()}/${locale}` }, open: t.emails.open };
 }
 
 /** Sends a test notification to one device of the owner's, straight away. */

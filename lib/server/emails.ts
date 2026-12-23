@@ -77,7 +77,7 @@ export type Email = { subject: string; text: string; html: string; images: Inlin
 type Context = { locale: Locale; timezone: string; appUrl: string };
 
 /** The parts every email is built from: a title, a few lines, an optional error box, one link. */
-type Content = { subject: string; lines: string[]; details?: string; link?: string };
+export type Content = { subject: string; lines: string[]; details?: string; link?: string };
 
 /** In right-to-left emails every inserted value is isolated, so "4.00 KB" or "web-1" keep their order. */
 function content<K extends NotificationKind>(t: Dict, kind: K, raw: NotificationData[K], ctx: Context): Content {
@@ -318,6 +318,12 @@ ${escape(t.emails.why)} <a href="${escape(settings)}" style="color:#5f6b66;text-
 export function renderEmail<K extends NotificationKind>(kind: K, data: NotificationData[K], ctx: Context): Email {
   const t = DICTIONARIES[ctx.locale];
   return layout(t, ctx, content(t, kind, data, ctx));
+}
+
+/** The same alert for a chat (lib/server/chat.ts), and what its link is called. */
+export function renderChat<K extends NotificationKind>(kind: K, data: NotificationData[K], ctx: Context) {
+  const t = DICTIONARIES[ctx.locale];
+  return { content: content(t, kind, data, ctx), open: t.emails.open };
 }
 
 /** How long a notification's text may be; phones cut it off around here anyway. */

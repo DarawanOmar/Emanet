@@ -5,9 +5,11 @@ import { BookOpen, Check, ChevronRight, Compass, Globe, LogOut, ScrollText, User
 import { AgentsCard } from "@/components/agents-card";
 import { AlertsCard } from "@/components/alerts-card";
 import { AppearanceCard } from "@/components/appearance-card";
+import { SlackCard, TelegramCard } from "@/components/chat-cards";
 import { PushCard, SignOutForm } from "@/components/push-card";
 import { ChangePasswordButton, TwoFactorCard } from "@/components/security-card";
 import { TimezoneField } from "@/components/timezone-field";
+import { chatStatus } from "@/lib/server/chat";
 import { getNotificationSettings, mailConfigured } from "@/lib/server/notifications";
 import { getPushPublicKey } from "@/lib/server/push";
 import { getAgentAutoUpdate, getTimezone } from "@/lib/server/settings";
@@ -38,12 +40,13 @@ export default function SettingsPage() {
 async function Settings() {
   const { locale, t } = await getI18n();
   const user = await requireUser(locale);
-  const [timezone, alerts, twoFactor, autoUpdate, release] = await Promise.all([
+  const [timezone, alerts, twoFactor, autoUpdate, release, chats] = await Promise.all([
     getTimezone(),
     getNotificationSettings(),
     twoFactorStatus(user.id),
     getAgentAutoUpdate(),
     agentRelease(),
+    chatStatus(),
   ]);
   const zones = Intl.supportedValuesOf("timeZone");
   // Null until the VAPID keys are in .env: then the card isn't shown.
@@ -59,6 +62,7 @@ async function Settings() {
         width (the rail takes part of the window).
           wide:   account · two-factor     │ language & time zone
                   email alerts             │ notifications on this device
+                  Slack · Telegram         │
                                            │ appearance
                   agents                   │
                   Emanet guide             │
@@ -107,6 +111,8 @@ async function Settings() {
               initial={{ ...alerts, to: alerts.to.join(", ") }}
               mailReady={mailConfigured()}
             />
+            <SlackCard className="order-4 @6xl:order-none" connected={chats.slack} />
+            <TelegramCard className="order-4 @6xl:order-none" connected={chats.telegram} />
             <AgentsCard
               className="order-6 @3xl:col-span-2 @6xl:order-none"
               autoUpdate={autoUpdate}

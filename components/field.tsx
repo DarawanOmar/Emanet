@@ -36,7 +36,8 @@ export function Field({ label, hint, error, ltr, className, type, ...props }: Fi
             "h-14 w-full rounded-2xl border bg-surface px-4 text-ink transition-colors duration-150 outline-none placeholder:text-ink-3",
             "focus:border-ink focus-visible:outline-none",
             ltr && "text-left rtl:text-right",
-            isPassword && "pe-14",
+            // The eye sits at the page's end side: in right-to-left that is the left of a left-to-right input.
+            isPassword && (ltr ? "pe-14 rtl:ps-14 rtl:pe-4" : "pe-14"),
             error ? "border-neg" : "border-line",
           )}
           {...props}

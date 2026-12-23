@@ -386,7 +386,7 @@ export function PolicyForm({
               )}
               <div>
                 <p className="mb-1.5 px-1 text-sm text-ink-3">{t.backups.testAccountHow}</p>
-                <CodeBlock value={TEST_ACCOUNT[database]} label={t.backups.testAccountHow} />
+                <CodeBlock value={TEST_ACCOUNT[database]} label={t.backups.testAccountHow} multiline />
               </div>
             </>
           )}

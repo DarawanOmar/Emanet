@@ -28,6 +28,7 @@ import { getI18n } from "@/lib/i18n/server";
 import { activeJobs, recentRuns } from "@/lib/server/jobs";
 import { getNotificationSettings, mailConfigured } from "@/lib/server/notifications";
 import { pushDeviceCount } from "@/lib/server/push";
+import { connectedChats } from "@/lib/server/chat";
 import { getAlerts, getOverview, runsByDay, upcomingRuns, type Alert, type Overview } from "@/lib/server/overview";
 import { getTimezone } from "@/lib/server/settings";
 
@@ -50,7 +51,7 @@ async function OverviewScreen() {
   const { locale, t } = await getI18n();
   await requireUser(locale);
   const timezone = await getTimezone();
-  const [o, running, alerts, upcoming, days, recent, alertSettings, pushDevices] = await Promise.all([
+  const [o, running, alerts, upcoming, days, recent, alertSettings, pushDevices, chats] = await Promise.all([
     getOverview(),
     activeJobs(),
     getAlerts(),
@@ -59,13 +60,14 @@ async function OverviewScreen() {
     recentRuns(6),
     getNotificationSettings(),
     pushDeviceCount(),
+    connectedChats(),
   ]);
   const base = `/${locale}`;
   const started = o.servers.total > 0 || o.policies.total > 0;
-  // Nothing would reach anyone: the switches are off, or there's neither an email nor a device with push on.
+  // Nothing would reach anyone: the switches are off, or there's no email, chat or device with push on.
   const emailOff =
     !(alertSettings.onFailure || alertSettings.onOffline || alertSettings.onStorage) ||
-    ((!mailConfigured() || alertSettings.to.length === 0) && pushDevices === 0);
+    ((!mailConfigured() || alertSettings.to.length === 0) && pushDevices === 0 && chats.length === 0);
   const linkClass = "font-semibold underline decoration-gold decoration-2 underline-offset-4";
 
   return (

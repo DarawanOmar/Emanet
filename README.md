@@ -186,7 +186,7 @@ In `.env`, for both Docker and PM2:
 | `APP_URL` | `https://backup.example.com` |
 | `SESSION_SECRET` | `openssl rand -base64 48` |
 | `APP_ENCRYPTION_KEY` | `openssl rand -base64 32` |
-| `RESEND_API_KEY` or `SMTP_URL` | For email alerts. Leave both empty for none. |
+| `RESEND_API_KEY` or `SMTP_URL` | For email alerts. Leave both empty for none. Slack and Telegram are connected in the app, under Settings. |
 | `MAIL_FROM` | `Emanet <backup@example.com>` |
 | `VAPID_*` | Optional, for push notifications (see `.env.example`) |
 

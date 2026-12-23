@@ -493,6 +493,8 @@ model Notification {
   /// Rows with the same key within a few hours are dropped, so a failing
   /// bucket sends one email, not one per check.
   dedupeKey String?            @db.VarChar(191)
+  /// Where it has arrived already ("email", "slack", "telegram"): a retry leaves those out.
+  delivered Json?
   attempts  Int                @default(0)
   /// Not tried before this (back-off after a failed send).
   nextTryAt DateTime           @default(now())
