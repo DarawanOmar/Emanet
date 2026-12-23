@@ -58,6 +58,8 @@ export type NotificationData = {
 
 type RestoreData = {
   jobId: string;
+  /** An automatic test restore. */
+  auto?: boolean;
   policyName: string;
   serverName: string;
   mode: "NEW_TARGET" | "OVERWRITE" | "TEST";
@@ -115,6 +117,14 @@ function content<K extends NotificationKind>(t: Dict, kind: K, raw: Notification
       const d = raw as RestoreData;
       const vars = { policy: d.policyName, server: d.serverName, time: at(d.at), target: d.target };
       const failed = kind === "RESTORE_FAILED";
+      if (failed && d.mode === "TEST") {
+        return {
+          subject: fmt(t.emails.testFailedSubject, vars),
+          lines: [fmt(t.emails.testFailedBody, vars), t.emails.testFailedMeaning, ...(d.auto ? [t.emails.testFailedAccount] : [])],
+          details: d.error,
+          link: `${base}/history/${d.jobId}`,
+        };
+      }
       const body = failed
         ? t.emails.restoreFailedBody
         : d.mode === "TEST"

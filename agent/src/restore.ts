@@ -54,6 +54,15 @@ function mysqlHint(message: string) {
   return "";
 }
 
+/** Removes what a test restored. When that fails the test has failed: the server would slowly fill up. */
+async function removeTest(what: string, remove: () => Promise<unknown>) {
+  try {
+    await remove();
+  } catch (error) {
+    throw new Error(`The backup was restored without a problem, but ${what} could not be removed: ${errorMessage(error)}`);
+  }
+}
+
 /** Runs a command and streams its stdout through `output` (e.g. gzip into a file). */
 async function drain(tool: Tool, args: string[], output: Stream[], signal?: AbortSignal, { watch, ...options }: RunOptions = {}) {
   const child = spawn(tool.command, args, { stdio: ["ignore", "pipe", "pipe"], ...options });
@@ -239,7 +248,7 @@ async function prepareMysql(job: RestoreJobSpec, workDir: string, reporter: Repo
       }
 
       if (job.mode === "TEST") {
-        await sql(`DROP DATABASE IF EXISTS ${ident(db)}`);
+        await removeTest(`the temporary database ${db}`, () => sql(`DROP DATABASE IF EXISTS ${ident(db)}`));
         details.push(`The temporary database ${db} was removed.`);
       }
       return { target: db, items: tableCount, bytes: imported.bytes, details };
@@ -376,7 +385,7 @@ async function preparePostgres(job: RestoreJobSpec, workDir: string, reporter: R
       ];
 
       if (job.mode === "TEST") {
-        await dropDb(db);
+        await removeTest(`the temporary database ${db}`, () => dropDb(db));
         details.push(`The temporary database ${db} was removed.`);
       } else {
         details.push(
@@ -450,6 +459,7 @@ async function prepareDirectory(job: RestoreJobSpec, workDir: string, reporter: 
       const { streams, out } = unpack(job, file, reporter);
       const entries = await feed(tar, ["-x", "-v", "-f", "-", "-C", target], streams, reporter.signal, { watch: target });
       reporter.log("INFO", `Extracted ${count(entries)} entries (${bytes(out.bytes)}) in ${Math.round((Date.now() - started) / 1000)} s.`);
+      if (job.mode === "TEST") await removeTest(`the temporary folder ${target}`, () => rm(target, { recursive: true, force: true }));
       const details =
         job.mode === "TEST"
           ? [`Test restore passed: ${count(entries)} files and folders (${bytes(out.bytes)}) extracted.`, "The temporary folder was removed."]
@@ -550,6 +560,13 @@ export async function runRestore(api: Api, job: RestoreJobSpec, workDir: string,
       message += undone
         ? ` The original was put back; its safety copy is still at ${safety.path}.`
         : ` The original could NOT be put back automatically: it is saved at ${safety.path}.`;
+    }
+    if (job.mode === "TEST") {
+      let left = !undone;
+      if (job.target.type === "DIRECTORY") {
+        for (const item of cleanup) await rm(item, { recursive: true, force: true }).catch(() => (left = true));
+      }
+      if (left) message += " What the test had restored is still on the server: remove it by hand.";
     }
     await reporter.stop();
     await api

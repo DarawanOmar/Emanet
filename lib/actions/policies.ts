@@ -41,6 +41,7 @@ export async function savePolicyAction(
       cron: checked.data.cron,
       timezone: checked.data.timezone,
       encrypt: checked.data.encrypt,
+      testRestores: checked.data.testEvery,
       retention: `${checked.data.retentionMode}:${checked.data.retentionValue}`,
     },
   });

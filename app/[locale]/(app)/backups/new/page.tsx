@@ -54,6 +54,9 @@ async function NewPolicy() {
     retentionMode: "DAYS",
     retentionValue: 30,
     autoClean: false,
+    testEvery: "OFF",
+    testDbUser: "",
+    testDbPassword: "",
   };
 
   return (
@@ -64,6 +67,7 @@ async function NewPolicy() {
         initial={initial}
         hasDbPassword={false}
         hasPassphrase={false}
+        hasTestDbPassword={false}
         servers={servers}
         storage={storage}
         timezones={Intl.supportedValuesOf("timeZone")}

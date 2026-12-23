@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -158,4 +160,28 @@ test("an undo that can't be done says where the original is", async () => {
 test("a system folder is refused by the agent too", { skip: process.platform === "win32" }, async () => {
   await run(jobFor("etc", "/etc", "OVERWRITE"));
   assert.match(String(calls.find((call) => call.path.endsWith("/fail"))?.body.error), /system folder/);
+});
+
+test("a test restore leaves nothing behind, and says so when it can't", async () => {
+  const left = path.join(root, "work", "emanet-test-tested");
+  await run(jobFor("tested", "", "TEST"));
+  assert.ok(!fs.existsSync(left));
+  assert.match(JSON.stringify(calls.find((call) => call.path.endsWith("/restored"))?.body.details), /Test restore passed.*temporary folder was removed/);
+
+  calls = [];
+  const { rm } = fsp;
+  let extracted = false;
+  fsp.rm = async (target, options) => {
+    if (String(target) !== left || !(extracted ||= fs.existsSync(left))) return rm(target, options);
+    throw new Error("EBUSY: resource busy");
+  };
+  syncBuiltinESMExports();
+  try {
+    await run(jobFor("tested", "", "TEST"));
+  } finally {
+    fsp.rm = rm;
+    syncBuiltinESMExports();
+  }
+  assert.ok(!calls.some((call) => call.path.endsWith("/restored")));
+  assert.match(String(calls.find((call) => call.path.endsWith("/fail"))?.body.error), /restored without a problem, but the temporary folder .* could not be removed: EBUSY.*still on the server/);
 });

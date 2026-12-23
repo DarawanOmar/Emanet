@@ -37,6 +37,8 @@ export const STAGES = ["PREPARE", "CREATE", "PROTECT", "TRANSFER", "VERIFY"] as 
 export const SCHEDULED_ATTEMPTS = 3;
 /** Wait before attempt 2, attempt 3. */
 const RETRY_DELAYS_MS = [5 * 60_000, 15 * 60_000];
+/** A failed automatic test restore is tried once more after this. */
+const TEST_AGAIN_MS = 24 * 60 * 60_000;
 /** Putting thousands of parts together can take storage minutes. */
 const COMPLETE_TIMEOUT_MS = 5 * 60_000;
 /** Pauses between looks at a finished upload while storage has a hiccup. */
@@ -224,15 +226,25 @@ export async function finishFailed(
     }
   }
   if (outcome.canceled) return;
+  if (job.kind === "RESTORE" && job.trigger === "SCHEDULE" && job.attempt < job.maxAttempts) {
+    await db.backupPolicy.updateMany({
+      where: { id: job.policyId, testEvery: { not: "OFF" } },
+      data: { nextTestAt: new Date(now.getTime() + TEST_AGAIN_MS) },
+    });
+  }
   if (job.kind === "BACKUP") await notifyRun(jobId, "BACKUP_FAILED");
   else await notifyRestore(jobId, "RESTORE_FAILED");
 }
 
-/** Queues the email about a finished restore (restores always say how they ended). */
+/**
+ * Queues the email about a finished restore: it always says how it ended,
+ * except an automatic test that passed.
+ */
 export async function notifyRestore(jobId: string, kind: "RESTORE_FAILED" | "RESTORE_SUCCEEDED") {
   const job = await db.job.findUnique({
     where: { id: jobId },
     select: {
+      trigger: true,
       restoreMode: true,
       restoreTarget: true,
       safetyCopy: true,
@@ -243,8 +255,11 @@ export async function notifyRestore(jobId: string, kind: "RESTORE_FAILED" | "RES
     },
   });
   if (!job) return;
+  const auto = job.trigger === "SCHEDULE";
+  if (auto && kind === "RESTORE_SUCCEEDED") return;
   await notify(kind, {
     jobId,
+    auto,
     policyName: job.policy.name,
     serverName: job.server.name,
     mode: job.restoreMode ?? "NEW_TARGET",

@@ -38,6 +38,8 @@ const load = async () => ({
   ...(await import("../../lib/server/drive")),
   ...(await import("../../lib/server/file-links")),
   ...(await import("../../lib/server/overdue")),
+  ...(await import("../../lib/server/auto-test")),
+  ...(await import("../../lib/server/scheduler")),
   ...(await import("../../lib/server/overview")),
   ...(await import("../../lib/server/worker-watch")),
   ...(await import("../../lib/server/history")),
@@ -584,4 +586,97 @@ test("switching encryption during a backup doesn't fail it", { skip }, async () 
     });
   assert.equal((await send("sql.gz.enc")).ok, false, "not what the run was started with");
   assert.ok((await send("sql.gz")).ok);
+});
+
+// ─── Automatic test restores ─────────────────────────────────────────────────
+
+test("a test restore runs by itself when the server is idle, and passes quietly", { skip }, async () => {
+  await withRecipient();
+  await app.db.backupPolicy.updateMany({ data: { paused: true } });
+  const now = new Date();
+  const { id } = await policy({ testEvery: "WEEKLY", nextTestAt: now, testDbUser: "tester", testDbPasswordEnc: app.sealSecret("pw"), nextRunAt: new Date(now.getTime() + 5 * HOUR) });
+  const online = () => app.db.server.update({ where: { id: serverId }, data: { lastSeenAt: new Date() } });
+  const state = () => app.db.backupPolicy.findUniqueOrThrow({ where: { id } });
+
+  await online();
+  assert.equal(await app.queueDueTests(), 0, "no backup yet");
+  await backup(id);
+  const newest = await backup(id);
+  await app.db.server.update({ where: { id: serverId }, data: { lastSeenAt: new Date(now.getTime() - HOUR) } });
+  assert.equal(await app.queueDueTests(), 0, "offline");
+  await online();
+  const soon = await policy({ nextRunAt: new Date(now.getTime() + 10 * 60_000) });
+  assert.equal(await app.queueDueTests(), 0, "a backup is due soon");
+  await app.db.backupPolicy.delete({ where: { id: soon.id } });
+
+  assert.deepEqual(await Promise.all([app.queueDueTests(), app.queueDueTests()]).then((n) => n[0] + n[1]), 1, "queued once");
+  assert.ok((await state()).nextTestAt!.getTime() > now.getTime() + 6 * DAY);
+  const spec = await app.claimJob(serverId);
+  assert.ok(spec?.kind === "RESTORE" && spec.target.type === "MYSQL");
+  assert.deepEqual([spec.mode, spec.artifact.id, spec.target.user, spec.target.password, spec.target.database], ["TEST", newest.id, "tester", "pw", ""]);
+
+  // A backup that comes due meanwhile waits for it instead of being skipped.
+  const slot = new Date(Date.now() - 1000);
+  await app.db.backupPolicy.update({ where: { id }, data: { nextRunAt: slot } });
+  assert.deepEqual(await app.queueDueRuns(), { scheduled: 0, skipped: 0 });
+  assert.equal((await state()).nextRunAt?.getTime(), slot.getTime());
+
+  const mails = await app.db.notification.count();
+  assert.ok((await app.restore.finishRestore(serverId, spec.id, { target: "emanet_test_x", items: 3, bytes: 9, details: ["Test restore passed: 3 tables."], safetyCopy: null })).ok);
+  assert.equal(await app.db.notification.count(), mails, "no alert when it passes");
+  assert.ok((await state()).lastTestedAt);
+  assert.equal((await app.queueDueRuns()).scheduled, 1);
+});
+
+test("a failed test restore is alerted on, tried once more a day later, then at its usual time", { skip }, async () => {
+  await withRecipient();
+  await app.db.backupPolicy.updateMany({ data: { paused: true } });
+  const { id } = await policy({ testEvery: "MONTHLY", nextTestAt: new Date() });
+  await backup(id);
+  await app.db.server.update({ where: { id: serverId }, data: { lastSeenAt: new Date() } });
+  const fail = async () => {
+    await app.db.backupPolicy.update({ where: { id }, data: { nextTestAt: new Date() } });
+    assert.equal(await app.queueDueTests(), 1);
+    const spec = await app.claimJob(serverId);
+    assert.ok(spec?.kind === "RESTORE");
+    await app.failJobFromAgent(serverId, spec.id, { error: "Access denied", stage: "RESTORE", retryable: false });
+    const next = (await app.db.backupPolicy.findUniqueOrThrow({ where: { id } })).nextTestAt!;
+    return { jobId: spec.id, days: Math.round((next.getTime() - Date.now()) / DAY) };
+  };
+  const first = await fail();
+  const second = await fail();
+  assert.deepEqual([first.days, second.days, (await fail()).days], [1, 30, 1]);
+
+  const alert = (await alertsOf("RESTORE_FAILED")).find((row) => (row.data as { jobId: string }).jobId === first.jobId);
+  assert.ok(alert);
+  const { renderEmail } = await import("../../lib/server/emails");
+  for (const locale of ["en", "ckb", "ar"] as const) {
+    const email = renderEmail("RESTORE_FAILED", alert.data as never, { locale, timezone: "UTC", appUrl: "https://x.test" });
+    assert.match(email.text, /Access denied/);
+    assert.doesNotMatch(email.text, /\{\w+\}/);
+  }
+  assert.ok((await app.getAlerts()).some((row) => row.kind === "testFailed" && row.id === id));
+});
+
+test("the policy form: test restores and their account", { skip }, async () => {
+  const input = {
+    name: "Shop", serverId, storageId, sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
+    frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
+    retentionMode: "DAYS" as const, retentionValue: 30, autoClean: false, testEvery: "WEEKLY" as const, testDbUser: "tester", testDbPassword: "pw",
+  };
+  const save = async (id: string | null, change: Partial<Parameters<App["checkPolicy"]>[0]> = {}) => {
+    const checked = app.checkPolicy({ ...input, ...change });
+    assert.ok(checked.ok);
+    const saved = id ? await app.updatePolicy(id, checked.data) : await app.createPolicy(checked.data);
+    assert.ok(saved.ok);
+    return app.db.backupPolicy.findUniqueOrThrow({ where: { id: saved.policy.id } });
+  };
+  const made = await save(null);
+  assert.ok(made.nextTestAt && made.testDbPasswordEnc);
+  assert.ok(!("testDbPasswordEnc" in (await app.getPolicy(made.id))!), "the password never reaches a screen");
+  assert.equal((await save(made.id, { testDbPassword: "" })).testDbPasswordEnc, made.testDbPasswordEnc, "kept");
+  assert.equal((await save(made.id, { testDbUser: "root", testDbPassword: "" })).testDbPasswordEnc, null, "another user doesn't get the old password");
+  await app.db.backupPolicy.update({ where: { id: made.id }, data: { lastTestedAt: new Date() } });
+  assert.equal((await save(made.id, { testEvery: "OFF" })).nextTestAt, null);
+  assert.ok((await save(made.id, { testEvery: "MONTHLY" })).nextTestAt!.getTime() > Date.now() + 29 * DAY, "tested lately");
 });

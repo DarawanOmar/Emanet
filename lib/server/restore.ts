@@ -34,6 +34,9 @@ const AGENT_LINK_SECONDS = 12 * 60 * 60;
 /** A browser download link works this long. */
 const BROWSER_LINK_SECONDS = 15 * 60;
 
+/** An automatic test that failed is tried once more. */
+const AUTO_TEST_ATTEMPTS = 2;
+
 export const agentAtLeast = versionAtLeast;
 
 /** The agent version a restore of this kind of backup needs. */
@@ -80,8 +83,15 @@ function checkPath(path: string, original: string | null, sameServer: boolean): 
   return null;
 }
 
-/** Queues a restore. Refused while a backup or restore of the same policy is queued or running. */
-export async function enqueueRestore(raw: RestoreInput, requestedById: string): Promise<{ ok: true; jobId: string; policyName: string } | Refused> {
+/**
+ * Queues a restore; `auto` for one nobody asked for (auto-test.ts). Refused while a backup or restore of
+ * the same policy is queued or running.
+ */
+export async function enqueueRestore(
+  raw: RestoreInput,
+  requestedById: string | null,
+  auto?: { attempt: number },
+): Promise<{ ok: true; jobId: string; policyName: string } | Refused> {
   if (!RESTORE_MODES.includes(raw.mode)) return no("generic", "mode");
   const artifact = await db.artifact.findUnique({
     where: { id: raw.artifactId },
@@ -150,7 +160,7 @@ export async function enqueueRestore(raw: RestoreInput, requestedById: string): 
     const job = await tx.job.create({
       data: {
         kind: "RESTORE",
-        trigger: "MANUAL",
+        trigger: auto ? "SCHEDULE" : "MANUAL",
         policyId: policy.id,
         serverId: server.id,
         sourceArtifactId: artifact.id,
@@ -158,14 +168,15 @@ export async function enqueueRestore(raw: RestoreInput, requestedById: string): 
         restoreTarget: target,
         restoreDbUser: dbUser,
         restoreDbPassEnc: dbPassEnc,
-        maxAttempts: 1,
+        attempt: auto?.attempt ?? 1,
+        maxAttempts: auto ? AUTO_TEST_ATTEMPTS : 1,
         requestedById,
       },
       select: { id: true },
     });
     const what =
       raw.mode === "TEST"
-        ? "Queued: test restore into a temporary place, checked and then removed."
+        ? `Queued${auto ? " automatically" : ""}: test restore into a temporary place, checked and then removed.`
         : raw.mode === "OVERWRITE"
           ? `Queued: restore replacing ${target}, after a safety copy of it.`
           : `Queued: restore into ${target}.`;
@@ -310,7 +321,7 @@ const text = (value: unknown, max: number) => (typeof value === "string" ? value
  * too: the restore is there.
  */
 export async function finishRestore(serverId: string, jobId: string, body: RestoredRequest) {
-  const job = await db.job.findFirst({ where: { id: jobId, serverId }, select: { kind: true, status: true } });
+  const job = await db.job.findFirst({ where: { id: jobId, serverId }, select: { kind: true, status: true, restoreMode: true, policyId: true } });
   if (!job) return refuse(404, "jobNotFound", "No such job for this server.");
   if (job.kind !== "RESTORE") return refuse(409, "notRestore", "This job isn't a restore.");
   if (job.status === "SUCCEEDED") return { ok: true as const };
@@ -334,6 +345,7 @@ export async function finishRestore(serverId: string, jobId: string, body: Resto
     },
   });
   if (closed.count !== 1) return { ok: true as const }; // the same report, twice at once
+  if (job.restoreMode === "TEST") await db.backupPolicy.update({ where: { id: job.policyId }, data: { lastTestedAt: now } });
   await logJob(jobId, [
     ...details.map((message) => ({ level: "INFO" as const, stage: "RESTORE" as const, message })),
     ...(safetyCopy ? [{ level: "INFO" as const, stage: "RESTORE" as const, message: `Safety copy of what was there before: ${safetyCopy}` }] : []),

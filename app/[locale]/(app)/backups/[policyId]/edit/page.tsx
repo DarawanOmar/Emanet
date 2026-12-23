@@ -55,6 +55,9 @@ async function EditPolicy({ params }: Pick<PageProps<"/[locale]/backups/[policyI
     retentionMode: policy.retentionMode,
     retentionValue: policy.retentionValue,
     autoClean: policy.autoClean,
+    testEvery: policy.testEvery,
+    testDbUser: policy.testDbUser ?? "",
+    testDbPassword: "",
   };
 
   return (
@@ -68,6 +71,7 @@ async function EditPolicy({ params }: Pick<PageProps<"/[locale]/backups/[policyI
         initial={initial}
         hasDbPassword={policy.hasDbPassword}
         hasPassphrase={policy.hasPassphrase}
+        hasTestDbPassword={policy.hasTestDbPassword}
         servers={servers}
         storage={storage}
         // Keep a zone the runtime no longer lists (renamed zones) selectable.

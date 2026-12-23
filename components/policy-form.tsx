@@ -4,7 +4,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { KeyRound } from "lucide-react";
-import type { RetentionMode, SourceType } from "@/lib/generated/prisma/enums";
+import type { RetentionMode, SourceType, TestFrequency } from "@/lib/generated/prisma/enums";
 import { revealPassphraseAction, savePolicyAction } from "@/lib/actions/policies";
 import { formatRun } from "@/lib/format";
 import { fmt } from "@/lib/i18n/config";
@@ -22,6 +22,13 @@ const SOURCES: SourceType[] = ["MYSQL", "POSTGRES", "DIRECTORY"];
 /** Each database's usual port: switching between them swaps an untouched port. */
 const PORTS: Record<Exclude<SourceType, "DIRECTORY">, string> = { MYSQL: "3306", POSTGRES: "5432" };
 const RETENTION: RetentionMode[] = ["DAYS", "COUNT", "LATEST"];
+const TESTS: TestFrequency[] = ["OFF", "WEEKLY", "MONTHLY"];
+/** Makes an account that can only touch the temporary databases. */
+const TEST_ACCOUNT: Record<Exclude<SourceType, "DIRECTORY">, string> = {
+  MYSQL:
+    "CREATE USER 'emanet_test'@'localhost' IDENTIFIED BY 'a-long-password';\nGRANT ALL PRIVILEGES ON `emanet\\_test\\_%`.* TO 'emanet_test'@'localhost';",
+  POSTGRES: "CREATE ROLE emanet_test LOGIN CREATEDB PASSWORD 'a-long-password';",
+};
 const LEVELS = ["1", "6", "9"] as const;
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -38,6 +45,7 @@ export function PolicyForm({
   initial,
   hasDbPassword,
   hasPassphrase,
+  hasTestDbPassword,
   servers,
   storage,
   timezones,
@@ -47,6 +55,7 @@ export function PolicyForm({
   initial: PolicyInput;
   hasDbPassword: boolean;
   hasPassphrase: boolean;
+  hasTestDbPassword: boolean;
   servers: Array<{ id: string; name: string }>;
   storage: Array<{ id: string; name: string; bucket: string }>;
   timezones: string[];
@@ -340,6 +349,47 @@ export function PolicyForm({
             checked={values.autoClean}
             onChange={(checked) => set("autoClean", checked)}
           />
+        </Section>
+
+        <Section title={t.backups.testTitle}>
+          <Segmented
+            label={t.backups.testHow}
+            value={values.testEvery}
+            options={TESTS.map((every) => ({ value: every, label: t.backups.testEvery[every] }))}
+            onChange={(every) => set("testEvery", every)}
+          />
+          <p className="px-1 text-sm text-ink-3">{t.backups.testHint}</p>
+          {database && values.testEvery !== "OFF" && (
+            <>
+              <Field
+                label={t.backups.testDbUser}
+                ltr
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                hint={t.backups.testDbUserHint}
+                value={values.testDbUser}
+                onChange={(e) => set("testDbUser", e.target.value)}
+                error={errorFor("testDbUser")}
+              />
+              {values.testDbUser.trim() !== "" && (
+                <Field
+                  label={t.backups.dbPassword}
+                  type="password"
+                  ltr
+                  autoComplete="new-password"
+                  hint={hasTestDbPassword && values.testDbUser.trim() === initial.testDbUser ? t.backups.dbPasswordKeep : undefined}
+                  value={values.testDbPassword}
+                  onChange={(e) => set("testDbPassword", e.target.value)}
+                  error={errorFor("testDbPassword")}
+                />
+              )}
+              <div>
+                <p className="mb-1.5 px-1 text-sm text-ink-3">{t.backups.testAccountHow}</p>
+                <CodeBlock value={TEST_ACCOUNT[database]} label={t.backups.testAccountHow} />
+              </div>
+            </>
+          )}
         </Section>
 
         {error && !error.field && (

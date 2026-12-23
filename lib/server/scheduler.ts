@@ -1,6 +1,7 @@
 import { JOB_GIVE_UP_MS, JOB_STALE_MS } from "@/lib/agent-protocol";
 import { nextRuns } from "@/lib/schedule";
 import { flagOfflineAgents } from "@/lib/server/agent";
+import { queueDueTests } from "@/lib/server/auto-test";
 import { db } from "@/lib/server/db";
 import { enqueueBackup, finishFailed, logJob } from "@/lib/server/jobs";
 import { pruneHistory } from "@/lib/server/history";
@@ -31,7 +32,8 @@ const HOUSEKEEPING_EVERY_MS = 60 * 60_000;
  */
 export async function queueDueRuns(now = new Date()) {
   const due = await db.backupPolicy.findMany({
-    where: { paused: false, nextRunAt: { lte: now } },
+    // A restore of the same policy goes first; the backup runs when it is done, instead of being skipped.
+    where: { paused: false, nextRunAt: { lte: now }, jobs: { none: { kind: "RESTORE", status: { in: ["QUEUED", "RUNNING"] } } } },
     select: { id: true, name: true, cron: true, timezone: true, nextRunAt: true },
     take: 100,
   });
@@ -142,6 +144,7 @@ export async function tick(now = new Date()): Promise<TickReport> {
   await step("heartbeat", () => stampAlive(now));
   const runs = await step("schedule", () => queueDueRuns(now));
   const abandoned = await step("timeouts", () => failAbandonedRuns(now));
+  const testing = await step("test restores", () => queueDueTests(now));
   const offline = await step("offline agents", () => flagOfflineAgents(now));
   const overdue = await step("overdue backups", () => flagOverduePolicies(now));
   const checks = await step("backup checks", () => recheckDueBackups(now));
@@ -159,6 +162,7 @@ export async function tick(now = new Date()): Promise<TickReport> {
   return {
     ...runs,
     ...abandoned,
+    testing: testing ?? 0,
     offline: offline ?? 0,
     overdue: overdue ?? 0,
     checked: checks?.checked ?? 0,

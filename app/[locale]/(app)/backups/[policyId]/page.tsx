@@ -168,6 +168,19 @@ async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[polic
               items={[
                 { label: t.backups.compression, value: t.backups.compressionLevels[String(policy.compressionLevel) as "1" | "6" | "9"] },
                 { label: t.backups.encrypt, value: policy.encrypt ? t.backups.encrypted : t.backups.notEncrypted },
+                {
+                  label: t.backups.testTitle,
+                  value: (
+                    <>
+                      {t.backups.testEvery[policy.testEvery]}
+                      <span className="block text-sm font-normal text-ink-3">
+                        {policy.lastTestedAt
+                          ? fmt(t.backups.testLast, { time: formatDateTime(t, policy.lastTestedAt, timezone) })
+                          : t.backups.testNever}
+                      </span>
+                    </>
+                  ),
+                },
               ]}
             />
           </Panel>

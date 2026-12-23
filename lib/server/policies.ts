@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
-import type { RetentionMode, SourceType } from "@/lib/generated/prisma/client";
+import type { RetentionMode, SourceType, TestFrequency } from "@/lib/generated/prisma/client";
 import { checkSchedule, nextRuns, type Frequency } from "@/lib/schedule";
+import { nextTestAfter } from "@/lib/server/auto-test";
 import { openSecret, sealSecret } from "@/lib/server/crypto";
 import { db } from "@/lib/server/db";
 import type { Invalid } from "@/lib/server/storage";
@@ -10,6 +11,7 @@ export const SOURCE_TYPES = ["MYSQL", "POSTGRES", "DIRECTORY"] as const satisfie
 export const isDatabase = (type: SourceType) => type !== "DIRECTORY";
 export const DEFAULT_PORT: Record<Exclude<SourceType, "DIRECTORY">, number> = { MYSQL: 3306, POSTGRES: 5432 };
 export const RETENTION_MODES = ["DAYS", "COUNT", "LATEST"] as const satisfies readonly RetentionMode[];
+export const TEST_FREQUENCIES = ["OFF", "WEEKLY", "MONTHLY"] as const satisfies readonly TestFrequency[];
 export const COMPRESSION_LEVELS = [1, 6, 9] as const;
 export const RETENTION_LIMITS = { DAYS: [1, 3650], COUNT: [1, 1000] } as const;
 
@@ -39,6 +41,11 @@ export type PolicyInput = {
   retentionMode: RetentionMode;
   retentionValue: number;
   autoClean: boolean;
+  testEvery: TestFrequency;
+  /** The account for test restores; empty: the one above. */
+  testDbUser: string;
+  /** Empty on edit: keep the saved one, unless the user changed. */
+  testDbPassword: string;
 };
 
 type Checked = Omit<PolicyInput, "dbPort" | "excludes"> & {
@@ -109,10 +116,16 @@ export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Inv
     }
   }
 
+  if (!TEST_FREQUENCIES.includes(raw.testEvery)) return { ok: false, error: "generic", field: "testEvery" };
+  const testDbUser = database ? raw.testDbUser.trim() : "";
+  if (testDbUser.length > 80) return { ok: false, error: "dbUserRequired", field: "testDbUser" };
+  if (raw.testDbPassword.length > 200) return { ok: false, error: "generic", field: "testDbPassword" };
+
   return {
     ok: true,
     data: {
       ...raw,
+      testDbUser,
       name,
       dbHost,
       dbPort,
@@ -161,6 +174,8 @@ function fields(data: Checked) {
     retentionMode: data.retentionMode,
     retentionValue: data.retentionValue,
     autoClean: data.autoClean,
+    testEvery: data.testEvery,
+    testDbUser: data.testDbUser || null,
   };
 }
 
@@ -189,6 +204,8 @@ export async function createPolicy(data: Checked) {
       ...fields(data),
       dbPasswordEnc: isDatabase(data.sourceType) && data.dbPassword ? sealSecret(data.dbPassword) : null,
       passphraseEnc: passphrase ? sealSecret(passphrase) : null,
+      testDbPasswordEnc: data.testDbUser && data.testDbPassword ? sealSecret(data.testDbPassword) : null,
+      nextTestAt: nextTestAfter(data.testEvery, null),
       nextRunAt: nextRunOf(data.cron, data.timezone),
     },
     select: { id: true, name: true },
@@ -203,7 +220,7 @@ export async function createPolicy(data: Checked) {
 export async function updatePolicy(id: string, data: Checked) {
   const current = await db.backupPolicy.findUnique({
     where: { id },
-    select: { paused: true, passphraseEnc: true, cron: true, timezone: true },
+    select: { paused: true, passphraseEnc: true, cron: true, timezone: true, testEvery: true, testDbUser: true, lastTestedAt: true },
   });
   if (!current) return { ok: false as const, error: "notFound" as const };
   const missing = await targetsExist(data.serverId, data.storageId);
@@ -217,6 +234,12 @@ export async function updatePolicy(id: string, data: Checked) {
       ...(!isDatabase(data.sourceType) ? { dbPasswordEnc: null } : {}),
       ...(passphrase ? { passphraseEnc: sealSecret(passphrase) } : {}),
       nextRunAt: current.paused ? null : nextRunOf(data.cron, data.timezone),
+      ...(data.testDbUser && data.testDbPassword
+        ? { testDbPasswordEnc: sealSecret(data.testDbPassword) }
+        : data.testDbUser !== (current.testDbUser ?? "")
+          ? { testDbPasswordEnc: null }
+          : {}),
+      ...(data.testEvery !== current.testEvery ? { nextTestAt: nextTestAfter(data.testEvery, current.lastTestedAt) } : {}),
       ...(data.cron !== current.cron || data.timezone !== current.timezone ? watchFromNow() : {}),
     },
     select: { id: true, name: true },
@@ -247,6 +270,11 @@ const policySelect = {
   retentionMode: true,
   retentionValue: true,
   autoClean: true,
+  testEvery: true,
+  nextTestAt: true,
+  lastTestedAt: true,
+  testDbUser: true,
+  testDbPasswordEnc: true,
   paused: true,
   nextRunAt: true,
   lastRunAt: true,
@@ -257,14 +285,15 @@ const policySelect = {
 } as const;
 
 /** Secrets become yes/no flags before anything reaches a screen. */
-function publicPolicy<T extends { dbPasswordEnc: string | null; passphraseEnc: string | null; excludes: unknown }>(
+function publicPolicy<T extends { dbPasswordEnc: string | null; passphraseEnc: string | null; testDbPasswordEnc: string | null; excludes: unknown }>(
   row: T,
 ) {
-  const { dbPasswordEnc, passphraseEnc, excludes, ...rest } = row;
+  const { dbPasswordEnc, passphraseEnc, testDbPasswordEnc, excludes, ...rest } = row;
   return {
     ...rest,
     excludes: Array.isArray(excludes) ? (excludes as string[]) : [],
     hasDbPassword: !!dbPasswordEnc,
+    hasTestDbPassword: !!testDbPasswordEnc,
     hasPassphrase: !!passphraseEnc,
   };
 }

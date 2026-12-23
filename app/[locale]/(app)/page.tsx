@@ -7,6 +7,7 @@ import {
   Clock,
   Cpu,
   FileWarning,
+  FlaskConical,
   HardDrive,
   MailX,
   Server,
@@ -181,6 +182,7 @@ const ALERT_ICON: Record<Alert["kind"], LucideIcon> = {
   storageFailing: HardDrive,
   serverOffline: Server,
   policyFailed: X,
+  testFailed: FlaskConical,
   missing: FileWarning,
   policyStale: Clock,
 };
@@ -191,6 +193,7 @@ const ALERT_TONE: Record<Alert["kind"], "neg" | "warn"> = {
   storageFailing: "neg",
   serverOffline: "warn",
   policyFailed: "neg",
+  testFailed: "neg",
   missing: "neg",
   policyStale: "warn",
 };
@@ -208,6 +211,8 @@ function alertText(t: Dict, alert: Alert, timezone: string) {
         : fmt(a.serverNeverSeen, { name: alert.name });
     case "policyFailed":
       return fmt(a.policyFailed, { name: alert.name });
+    case "testFailed":
+      return fmt(a.testFailed, { name: alert.name });
     case "missing":
       return fmt(alert.count === 1 ? a.missingOne : a.missing, { name: alert.name, n: alert.count });
     case "policyStale":
@@ -226,6 +231,7 @@ function alertHref(base: string, alert: Alert) {
     case "serverOffline":
       return `${base}/servers/${alert.id}`;
     case "policyFailed":
+    case "testFailed":
       return `${base}/history/${alert.jobId}`;
     default:
       return `${base}/backups/${alert.id}`;

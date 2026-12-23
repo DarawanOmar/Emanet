@@ -48,11 +48,12 @@ export type Alert =
   | { kind: "storageFailing"; id: string; name: string; error: string | null }
   | { kind: "serverOffline"; id: string; name: string; lastSeenAt: Date | null }
   | { kind: "policyFailed"; id: string; name: string; jobId: string; error: string | null }
+  | { kind: "testFailed"; id: string; name: string; jobId: string }
   | { kind: "missing"; id: string; name: string; count: number }
   | { kind: "policyStale"; id: string; name: string; since: Date | null };
 
 export async function getAlerts(now = new Date()): Promise<Alert[]> {
-  const [workerSeenAt, storages, servers, policies, missing, overdue] = await Promise.all([
+  const [workerSeenAt, storages, servers, policies, missing, overdue, tested] = await Promise.all([
     getWorkerSeenAt(),
     db.storageConnection.findMany({ where: { status: "FAILED" }, select: { id: true, name: true, lastError: true } }),
     db.server.findMany({
@@ -81,6 +82,20 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
     }),
     db.artifact.groupBy({ by: ["policyId"], where: { status: "MISSING" }, _count: { _all: true } }),
     overduePolicies(now),
+    db.backupPolicy.findMany({
+      where: { testEvery: { not: "OFF" } },
+      select: {
+        id: true,
+        name: true,
+        jobs: {
+          where: { kind: "RESTORE", restoreMode: "TEST", status: { in: ["SUCCEEDED", "FAILED"] } },
+          orderBy: { finishedAt: "desc" },
+          take: 1,
+          select: { id: true, status: true },
+        },
+      },
+      orderBy: { name: "asc" },
+    }),
   ]);
 
   const alerts: Alert[] = [];
@@ -97,6 +112,9 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
     if (last?.status === "FAILED" && p._count.jobs === 0) {
       alerts.push({ kind: "policyFailed", id: p.id, name: p.name, jobId: last.id, error: last.error });
     }
+  }
+  for (const p of tested) {
+    if (p.jobs[0]?.status === "FAILED") alerts.push({ kind: "testFailed", id: p.id, name: p.name, jobId: p.jobs[0].id });
   }
   const names = new Map(policies.map((p) => [p.id, p.name]));
   for (const m of missing) {

@@ -51,6 +51,13 @@ enum RetentionMode {
   LATEST
 }
 
+/// How often the newest backup is restored into a temporary place and checked.
+enum TestFrequency {
+  OFF
+  WEEKLY
+  MONTHLY
+}
+
 enum JobKind {
   BACKUP
   RESTORE
@@ -311,6 +318,15 @@ model BackupPolicy {
   retentionValue   Int               @default(30)
   /// Expired backups are deleted by the worker only while this is on.
   autoClean        Boolean           @default(false)
+
+  /// Automatic test restores (lib/server/auto-test.ts).
+  testEvery         TestFrequency @default(OFF)
+  nextTestAt        DateTime?
+  /// When a test restore last passed, automatic or by hand.
+  lastTestedAt      DateTime?
+  /// The account that makes and drops the temporary database, when not the policy's own.
+  testDbUser        String?       @db.VarChar(80)
+  testDbPasswordEnc String?       @db.Text
 
   paused           Boolean           @default(false)
   nextRunAt        DateTime?
