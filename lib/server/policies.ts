@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import type { RetentionMode, SourceType, TestFrequency } from "@/lib/generated/prisma/client";
+import type { RetentionMode, SourceType, StorageConnection, TestFrequency } from "@/lib/generated/prisma/client";
 import { checkSchedule, nextRuns, type Frequency } from "@/lib/schedule";
 import { nextTestAfter } from "@/lib/server/auto-test";
+import { backupCounts } from "@/lib/server/backup-count";
 import { openSecret, sealSecret } from "@/lib/server/crypto";
 import { db } from "@/lib/server/db";
 import type { Invalid } from "@/lib/server/storage";
@@ -20,6 +21,8 @@ export type PolicyInput = {
   name: string;
   serverId: string;
   storageId: string;
+  /** Every backup is kept here too; empty: only in the one above. */
+  secondStorageId: string;
   sourceType: SourceType;
   dbHost: string;
   dbPort: string;
@@ -66,6 +69,7 @@ export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Inv
   if (name.length < 2 || name.length > 60) return { ok: false, error: "nameShort", field: "name" };
   if (!raw.serverId) return { ok: false, error: "serverRequired", field: "serverId" };
   if (!raw.storageId) return { ok: false, error: "storageRequired", field: "storageId" };
+  if (raw.secondStorageId && raw.secondStorageId === raw.storageId) return { ok: false, error: "sameStorage", field: "secondStorageId" };
   if (!SOURCE_TYPES.includes(raw.sourceType)) return { ok: false, error: "generic", field: "sourceType" };
 
   const database = raw.sourceType === "DIRECTORY" ? null : raw.sourceType;
@@ -156,6 +160,7 @@ function fields(data: Checked) {
     name: data.name,
     serverId: data.serverId,
     storageId: data.storageId,
+    secondStorageId: data.secondStorageId || null,
     sourceType: data.sourceType,
     dbHost: database ? data.dbHost : null,
     dbPort: database ? data.dbPort : null,
@@ -179,13 +184,26 @@ function fields(data: Checked) {
   };
 }
 
-async function targetsExist(serverId: string, storageId: string): Promise<Invalid | null> {
-  const [server, storage] = await Promise.all([
+type Place = Pick<StorageConnection, "provider" | "endpoint" | "bucket" | "driveAccountId">;
+/** Two connections to one bucket (or one Drive folder): a second copy there would be lost together with the first. */
+function samePlace(a: Place, b: Place) {
+  if (a.provider === "GDRIVE" || b.provider === "GDRIVE") {
+    return a.provider === b.provider && !!a.driveAccountId && a.driveAccountId === b.driveAccountId && a.bucket === b.bucket;
+  }
+  const host = (place: Place) => place.endpoint.toLowerCase().replace(/\/+$/, "");
+  return host(a) === host(b) && a.bucket === b.bucket;
+}
+
+async function targetsExist({ serverId, storageId, secondStorageId }: Checked): Promise<Invalid | null> {
+  const [server, storage, second] = await Promise.all([
     db.server.count({ where: { id: serverId } }),
-    db.storageConnection.count({ where: { id: storageId } }),
+    db.storageConnection.findUnique({ where: { id: storageId } }),
+    secondStorageId ? db.storageConnection.findUnique({ where: { id: secondStorageId } }) : null,
   ]);
   if (!server) return { ok: false, error: "serverRequired", field: "serverId" };
   if (!storage) return { ok: false, error: "storageRequired", field: "storageId" };
+  if (secondStorageId && !second) return { ok: false, error: "storageRequired", field: "secondStorageId" };
+  if (second && samePlace(storage, second)) return { ok: false, error: "sameStorage", field: "secondStorageId" };
   return null;
 }
 
@@ -196,7 +214,7 @@ const nextRunOf = (cron: string, timezone: string) => nextRuns(cron, timezone, 1
 
 /** Returns the new passphrase (once, never again) when the policy encrypts. */
 export async function createPolicy(data: Checked) {
-  const missing = await targetsExist(data.serverId, data.storageId);
+  const missing = await targetsExist(data);
   if (missing) return missing;
   const passphrase = data.encrypt ? generatePassphrase() : null;
   const policy = await db.backupPolicy.create({
@@ -223,7 +241,7 @@ export async function updatePolicy(id: string, data: Checked) {
     select: { paused: true, passphraseEnc: true, cron: true, timezone: true, testEvery: true, testDbUser: true, lastTestedAt: true },
   });
   if (!current) return { ok: false as const, error: "notFound" as const };
-  const missing = await targetsExist(data.serverId, data.storageId);
+  const missing = await targetsExist(data);
   if (missing) return missing;
   const passphrase = data.encrypt && !current.passphraseEnc ? generatePassphrase() : null;
   const policy = await db.backupPolicy.update({
@@ -281,7 +299,7 @@ const policySelect = {
   createdAt: true,
   server: { select: { id: true, name: true } },
   storage: { select: { id: true, name: true, bucket: true } },
-  _count: { select: { artifacts: { where: { status: "VERIFIED" } } } },
+  secondStorage: { select: { id: true, name: true, bucket: true } },
 } as const;
 
 /** Secrets become yes/no flags before anything reaches a screen. */
@@ -300,7 +318,8 @@ function publicPolicy<T extends { dbPasswordEnc: string | null; passphraseEnc: s
 
 export async function listPolicies() {
   const rows = await db.backupPolicy.findMany({ select: policySelect, orderBy: { createdAt: "asc" } });
-  return rows.map(publicPolicy);
+  const counts = await backupCounts();
+  return rows.map((row) => ({ ...publicPolicy(row), backups: counts.get(row.id) ?? 0 }));
 }
 
 export type PolicyRow = Awaited<ReturnType<typeof listPolicies>>[number];

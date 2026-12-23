@@ -77,7 +77,7 @@ async function Backups() {
                     <span>{fmt(t.backups.nextRun, { time: formatRelative(t, policy.nextRunAt) })}</span>
                   )}
                   <span>{retentionText(t, policy)}</span>
-                  <span>{fmt(t.backups.backupsStored, { n: policy._count.artifacts })}</span>
+                  <span>{fmt(t.backups.backupsStored, { n: policy.backups })}</span>
                 </>
               }
             >
@@ -93,7 +93,7 @@ async function Backups() {
                     value: <bdi className="code">{database ? policy.dbName : policy.sourcePath}</bdi>,
                   },
                   { label: t.backups.server, value: policy.server.name },
-                  { label: t.backups.storage, value: policy.storage.name },
+                  { label: t.backups.storage, value: [policy.storage, policy.secondStorage].flatMap((s) => (s ? [s.name] : [])).join(" + ") },
                   { label: t.backups.frequency, value: scheduleText(t, policy) },
                 ]}
               />

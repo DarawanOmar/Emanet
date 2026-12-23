@@ -47,6 +47,7 @@ const load = async () => ({
   ...(await import("../../lib/server/settings")),
   ...(await import("../../lib/server/notifications")),
   ...(await import("../../lib/server/chat")),
+  ...(await import("../../lib/server/copies")),
   uploadResumable: (await import("../../agent/src/upload")).uploadResumable,
 });
 type App = Awaited<ReturnType<typeof load>>;
@@ -109,12 +110,12 @@ async function upload(policyId: string, format: "sql.gz" | "tar.gz" = "sql.gz") 
     encrypted: false,
   });
   assert.ok(started.ok, JSON.stringify(started));
-  const put = await fetch(started.parts[0].url, { method: "PUT", body, headers: { "Content-MD5": md5 } });
+  const put = await fetch(started.parts[0].url, { method: "PUT", body: new Uint8Array(body), headers: { "Content-MD5": md5 } });
   assert.equal(put.status, 200);
   const finish = () => app.completeUpload(serverId, queued.jobId, { parts: [{ partNumber: 1, etag: put.headers.get("etag")! }] });
   const now = async () => ({
     job: await app.db.job.findUniqueOrThrow({ where: { id: queued.jobId } }),
-    artifact: await app.db.artifact.findUnique({ where: { jobId: queued.jobId } }),
+    artifact: await app.db.artifact.findFirst({ where: { jobId: queued.jobId } }),
   });
   return { jobId: queued.jobId, finish, now, objectKey: started.objectKey };
 }
@@ -235,7 +236,7 @@ test("a file storage can't confirm stays on record, and is found again", { skip 
 test("cancelling after the upload finished removes the file, or remembers it", { skip }, async () => {
   for (const failDeletes of [0, 10]) {
     const run = await upload((await policy()).id);
-    await app.db.artifact.update({ where: { jobId: run.jobId }, data: { uploadId: null } });
+    await app.db.artifact.updateMany({ where: { jobId: run.jobId }, data: { uploadId: null } });
     s3.objects.set(run.objectKey, { body: Buffer.from("x"), etag: "x" });
     s3.failDeletes = failDeletes;
     await app.finishFailed(run.jobId, { error: "Cancelled.", canceled: true });
@@ -328,7 +329,7 @@ async function driveBackup(policyId: string, size = MiB + 5) {
   const finish = () => app.completeUpload(serverId, queued.jobId, { parts: [] });
   const now = async () => ({
     job: await app.db.job.findUniqueOrThrow({ where: { id: queued.jobId } }),
-    artifact: await app.db.artifact.findUnique({ where: { jobId: queued.jobId } }),
+    artifact: await app.db.artifact.findFirst({ where: { jobId: queued.jobId } }),
   });
   return { jobId: queued.jobId, body, send, finish, now, progress };
 }
@@ -666,7 +667,7 @@ test("a failed test restore is alerted on, tried once more a day later, then at 
 
 test("the policy form: test restores and their account", { skip }, async () => {
   const input = {
-    name: "Shop", serverId, storageId, sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
+    name: "Shop", serverId, storageId, secondStorageId: "", sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
     frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
     retentionMode: "DAYS" as const, retentionValue: 30, autoClean: false, testEvery: "WEEKLY" as const, testDbUser: "tester", testDbPassword: "pw",
   };
@@ -735,4 +736,239 @@ test("alerts reach Slack and Telegram, and only the one that failed is retried",
   await app.disconnectChat("slack");
   assert.deepEqual(await app.connectedChats(), ["telegram"]);
   await app.disconnectChat("telegram");
+});
+
+// ─── Two storages ────────────────────────────────────────────────────────────
+
+/** A second bucket on its own "provider", and a policy that uses both; its agent is up to date and online. */
+async function twoStorages(data: Partial<Prisma.BackupPolicyUncheckedCreateInput> = {}) {
+  await app.db.backupPolicy.updateMany({ data: { paused: true } });
+  const other = await startFakeS3();
+  const { id: second } = await app.db.storageConnection.create({
+    data: { name: "Second", provider: "OTHER", endpoint: other.url, region: "us-east-1", bucket: "good", prefix: "copies/", forcePathStyle: true, accessKeyId: "k", secretKeyEnc: app.sealSecret("s"), status: "OK" },
+  });
+  await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.7.0", lastSeenAt: new Date() } });
+  const { id } = await policy({ secondStorageId: second, ...data });
+  return { id, second, other };
+}
+
+/** What an agent does with one storage of a run: ask, send, complete. */
+async function sendTo(jobId: string, target: string | undefined, body: Buffer, more?: boolean) {
+  const md5 = createHash("md5").update(body).digest("base64");
+  const started = await app.startUpload(serverId, jobId, { size: body.length, sha256: sha256(body), partSize: 5 * MiB, partMd5s: [md5], format: "sql.gz", encrypted: false, storageId: target });
+  if (!started.ok) return started;
+  const put = await fetch(started.parts[0].url, { method: "PUT", body: new Uint8Array(body), headers: { "Content-MD5": md5 } });
+  return app.completeUpload(serverId, jobId, { parts: [{ partNumber: 1, etag: put.headers.get("etag")! }], storageId: target, more });
+}
+const start = async (policyId: string) => {
+  const queued = await app.enqueueBackup(policyId, { trigger: "MANUAL" });
+  assert.ok(queued.ok, JSON.stringify(queued));
+  const spec = await app.claimJob(serverId);
+  assert.ok(spec?.kind === "BACKUP" && spec.id === queued.jobId);
+  return spec;
+};
+const jobOf = (id: string) => app.db.job.findUniqueOrThrow({ where: { id } });
+const copiesOf = (jobId: string) => app.db.artifact.findMany({ where: { jobId }, orderBy: { storageId: "asc" } });
+
+test("two storages: one run fills both, and they count as one backup", { skip }, async () => {
+  const { id, second, other } = await twoStorages();
+  const spec = await start(id);
+  assert.deepEqual(spec.storages?.map((s) => s.id), [storageId, second]);
+  const body = randomBytes(1000);
+  assert.ok((await sendTo(spec.id, storageId, body, true)).ok);
+  assert.equal((await jobOf(spec.id)).status, "RUNNING", "the second is still to come");
+  assert.equal((await sendTo(spec.id, "elsewhere", body)).ok, false, "only the storages of this run");
+  assert.ok((await sendTo(spec.id, second, body)).ok);
+  assert.equal((await jobOf(spec.id)).status, "SUCCEEDED");
+  const copies = await copiesOf(spec.id);
+  assert.deepEqual(copies.map((copy) => copy.status), ["VERIFIED", "VERIFIED"]);
+  assert.equal(copies[0].createdAt.getTime(), copies[1].createdAt.getTime());
+  assert.deepEqual([...other.objects.values()].map((object) => sha256(object.body)), [sha256(body)]);
+
+  const stored = await app.storedBackups(id);
+  assert.deepEqual([stored?.count, stored?.items.length, stored?.items[0].copies.length, stored?.bytes], [1, 1, 2, 2000]);
+  const [points] = await app.restore.restorePoints({ policyId: id });
+  assert.deepEqual([points.count, points.artifacts.length], [1, 1]);
+  assert.equal((await app.restore.getRestorePoint(copies[0].id))?.otherCopies[0].id, copies[1].id);
+  assert.equal(await app.queueMissingCopies(), 0, "nothing to copy");
+  assert.deepEqual(await app.deleteStorage(second), { ok: false, error: "storageInUse" });
+  await other.close();
+});
+
+test("two storages: when one refuses, the backup counts and only the copy is made again", { skip }, async () => {
+  const { id, second, other } = await twoStorages();
+  const spec = await start(id);
+  const body = randomBytes(1000);
+  await app.db.storageConnection.update({ where: { id: second }, data: { bucket: "typo" } });
+  assert.ok((await sendTo(spec.id, storageId, body, true)).ok);
+  assert.equal((await sendTo(spec.id, second, body)).ok, false);
+  await app.failJobFromAgent(serverId, spec.id, { error: "Second: NoSuchBucket", stage: "TRANSFER" });
+  assert.equal((await jobOf(spec.id)).status, "SUCCEEDED");
+  assert.equal(await app.db.job.count({ where: { policyId: id } }), 1, "the backup itself isn't repeated");
+  assert.equal((await app.getAlerts()).some((alert) => alert.kind === "copyMissing" && alert.id === id), false, "too soon");
+  assert.ok((await app.getAlerts(new Date(Date.now() + 7 * HOUR))).some((alert) => alert.kind === "copyMissing" && alert.id === id));
+
+  await app.db.storageConnection.update({ where: { id: second }, data: { status: "FAILED" } });
+  assert.equal(await app.queueMissingCopies(), 0, "not to a storage that's failing");
+  await app.db.storageConnection.update({ where: { id: second }, data: { status: "OK", bucket: "good" } });
+  await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.6.1" } });
+  assert.equal(await app.queueMissingCopies(), 0, "the agent is too old");
+  await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.7.0" } });
+
+  // Three tries, further and further apart, then one alert.
+  await withRecipient();
+  let now = Date.now();
+  for (const wait of [0, 16 * 60_000, 3 * HOUR]) {
+    if (wait) assert.equal(await app.queueMissingCopies(new Date(now + 60_000)), 0, "it waits first");
+    now += wait;
+    await app.db.server.update({ where: { id: serverId }, data: { lastSeenAt: new Date(now) } });
+    const both = await Promise.all([app.queueMissingCopies(new Date(now)), app.queueMissingCopies(new Date(now))]);
+    assert.equal(both[0] + both[1], 1);
+    const copy = await app.claimJob(serverId);
+    assert.ok(copy?.kind === "COPY" && copy.to.id === second && copy.artifact.sha256 === sha256(body));
+    assert.equal((await alertsOf("COPY_FAILED")).length, 0);
+    assert.equal((await sendTo(copy.id, second, randomBytes(1000))).ok, false, "another file isn't a copy");
+    await app.failJobFromAgent(serverId, copy.id, { error: "HTTP 503", stage: "TRANSFER" });
+  }
+  assert.equal(await app.queueMissingCopies(new Date(now + 60_000)), 0, "enough tries");
+  const [alert] = await alertsOf("COPY_FAILED");
+  const { renderEmail } = await import("../../lib/server/emails");
+  for (const locale of ["en", "ckb", "ar"] as const) {
+    const email = renderEmail("COPY_FAILED", alert.data as never, { locale, timezone: "UTC", appUrl: "https://x.test" });
+    assert.match(email.text, /Second/);
+    assert.doesNotMatch(email.text, /\{\w+\}/);
+  }
+  await other.close();
+});
+
+test("two storages: the first one failing doesn't stop the second, and a cancel keeps what is safe", { skip }, async () => {
+  const { id, second, other } = await twoStorages();
+  const spec = await start(id);
+  const body = randomBytes(1000);
+  // The first upload starts, and never finishes.
+  const md5 = createHash("md5").update(body).digest("base64");
+  assert.ok((await app.startUpload(serverId, spec.id, { size: 1000, sha256: sha256(body), partSize: 5 * MiB, partMd5s: [md5], format: "sql.gz", encrypted: false, storageId })).ok);
+  assert.ok((await sendTo(spec.id, second, body)).ok);
+  assert.deepEqual((await copiesOf(spec.id)).map((copy) => copy.storageId), [second], "the unfinished one is dropped");
+  assert.equal(await app.queueMissingCopies(), 1, "and copied from the second");
+  const copy = await app.claimJob(serverId);
+  assert.ok(copy?.kind === "COPY" && copy.to.id === storageId);
+  await app.failJobFromAgent(serverId, copy.id, { error: "x" });
+
+  const next = await start(id);
+  assert.ok((await sendTo(next.id, storageId, body, true)).ok);
+  await app.cancelJob(next.id);
+  await app.failJobFromAgent(serverId, next.id, { error: "Cancelled by the owner.", canceled: true });
+  assert.equal((await jobOf(next.id)).status, "SUCCEEDED");
+  assert.deepEqual((await copiesOf(next.id)).map((row) => row.status), ["VERIFIED"]);
+  assert.equal(await app.queueMissingCopies(), 0, "the owner didn't want it");
+
+  const both = await start(id);
+  await app.failJobFromAgent(serverId, both.id, { error: "disk full" });
+  assert.equal((await jobOf(both.id)).status, "FAILED", "no copy at all is a failed backup");
+  await other.close();
+});
+
+test("two storages: the keep rule counts backups, and never empties a storage", { skip }, async () => {
+  const { id, second, other } = await twoStorages({ retentionMode: "COUNT", retentionValue: 2 });
+  const runs: string[] = [];
+  for (let n = 0; n < 4; n++) {
+    const spec = await start(id);
+    const last = n === 3;
+    const body = randomBytes(100);
+    assert.ok((await sendTo(spec.id, storageId, body, !last)).ok);
+    if (!last) assert.ok((await sendTo(spec.id, second, body)).ok);
+    runs.push(spec.id);
+    await app.db.artifact.updateMany({ where: { jobId: spec.id }, data: { createdAt: new Date(Date.now() - (10 - n) * HOUR) } });
+  }
+  const stored = await app.storedBackups(id);
+  assert.deepEqual([stored?.count, stored?.expiredCount, stored?.expiredBytes], [4, 2, 400]);
+  // The second storage is out of order: the first is cleaned all the same.
+  other.failDeletes = 100;
+  const partly = await app.applyRetention(id);
+  assert.deepEqual([partly?.deleted, partly?.failed, partly?.freedBytes], [0, 2, 200]);
+  other.failDeletes = 0;
+  assert.deepEqual([(await app.applyRetention(id))?.freedBytes, other.objects.size], [200, 1]);
+  assert.deepEqual((await Promise.all(runs.map(copiesOf))).map((copies) => copies.filter((copy) => copy.status === "VERIFIED").length), [0, 0, 2, 1]);
+
+  // "Only the latest": the second storage keeps its own newest until it has the latest.
+  await app.db.backupPolicy.update({ where: { id }, data: { retentionMode: "LATEST" } });
+  await app.applyRetention(id);
+  assert.deepEqual((await copiesOf(runs[2])).filter((copy) => copy.status === "VERIFIED").map((copy) => copy.storageId), [second]);
+  await other.close();
+});
+
+test("two storages: the form refuses the same place twice, and an old agent fills the first", { skip }, async () => {
+  const { id, second, other } = await twoStorages();
+  const same = await app.db.storageConnection.create({
+    data: { name: "Same", provider: "OTHER", endpoint: `${s3.url}/`, region: "x", bucket: "good", accessKeyId: "k", secretKeyEnc: app.sealSecret("s") },
+  });
+  const input = {
+    name: "Shop", serverId, storageId, secondStorageId: same.id, sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
+    frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
+    retentionMode: "DAYS" as const, retentionValue: 30, autoClean: false, testEvery: "OFF" as const, testDbUser: "", testDbPassword: "",
+  };
+  assert.deepEqual(app.checkPolicy({ ...input, secondStorageId: storageId }), { ok: false, error: "sameStorage", field: "secondStorageId" });
+  const checked = app.checkPolicy(input);
+  assert.ok(checked.ok);
+  assert.deepEqual(await app.createPolicy(checked.data), { ok: false, error: "sameStorage", field: "secondStorageId" });
+  assert.ok((await app.updatePolicy(id, { ...checked.data, secondStorageId: second })).ok);
+
+  await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.6.1" } });
+  await backup(id);
+  assert.equal((await app.storedBackups(id))?.items[0].copies.length, 1);
+  await other.close();
+});
+
+test("two storages, with the real agent: a run with one storage down, then the copy", { skip }, async () => {
+  const { id, second, other } = await twoStorages({ sourceType: "DIRECTORY", sourcePath: "x" });
+  const dir = await mkdtemp(path.join(os.tmpdir(), "emanet-two-"));
+  await writeFile(path.join(dir, "hello.txt"), "hello");
+  await app.db.backupPolicy.update({ where: { id }, data: { sourcePath: dir } });
+  // The app's agent API, as the routes serve it.
+  const http = await import("node:http");
+  const api = http.createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) text += chunk;
+    const [, jobId, call] = /jobs\/([^/]+)\/(\w+)$/.exec(request.url!)!;
+    const body = JSON.parse(text || "{}");
+    const calls = { events: app.recordJobEvents, upload: app.startUpload, complete: app.completeUpload, fail: app.failJobFromAgent, download: app.restore.freshDownload } as Record<string, (...args: never[]) => Promise<{ ok: boolean; status?: unknown }>>;
+    const reply = await calls[call](serverId as never, jobId as never, body as never);
+    response.writeHead(reply.ok ? 200 : (reply.status as number)).end(JSON.stringify(reply));
+  });
+  await new Promise<void>((resolve) => api.listen(0, "127.0.0.1", resolve));
+  const { Api } = await import("../../agent/src/api");
+  const { Reporter } = await import("../../agent/src/reporter");
+  const agent = new Api(`http://127.0.0.1:${(api.address() as { port: number }).port}`, "token");
+  const PATH = process.env.PATH;
+  // Git for Windows' tar reads "C:" as a host name; Windows' own doesn't.
+  if (process.platform === "win32") process.env.PATH = `C:\\Windows\\System32;${PATH}`;
+  try {
+    const work = path.join(dir, "..", `${path.basename(dir)}-work`);
+    await app.db.storageConnection.update({ where: { id: storageId }, data: { bucket: "typo" } });
+    const spec = await start(id);
+    await (await import("../../agent/src/backup")).runBackup(agent, spec, work, new Reporter(agent, spec.id));
+    assert.equal((await jobOf(spec.id)).status, "SUCCEEDED");
+    const [only, ...none] = await copiesOf(spec.id);
+    assert.deepEqual([only.storageId, only.status, none.length], [second, "VERIFIED", 0]);
+
+    await app.db.storageConnection.update({ where: { id: storageId }, data: { bucket: "good" } });
+    assert.equal(await app.queueMissingCopies(), 1);
+    const copy = await app.claimJob(serverId);
+    assert.ok(copy?.kind === "COPY");
+    await (await import("../../agent/src/copy")).runCopy(agent, copy, work, new Reporter(agent, copy.id));
+    const done = await jobOf(copy.id);
+    assert.deepEqual([done.status, done.error], ["SUCCEEDED", null]);
+    assert.deepEqual((await copiesOf(spec.id)).map((row) => [row.status, row.sha256]), [["VERIFIED", only.sha256], ["VERIFIED", only.sha256]]);
+    assert.equal(await app.queueMissingCopies(), 0);
+    const { readdir } = await import("node:fs/promises");
+    assert.deepEqual(await readdir(work), [], "nothing is left on the server");
+    await rm(work, { recursive: true, force: true });
+  } finally {
+    process.env.PATH = PATH;
+    api.close();
+    api.closeAllConnections();
+    await rm(dir, { recursive: true, force: true });
+    await other.close();
+  }
 });

@@ -1,3 +1,5 @@
+import { backupCounts } from "@/lib/server/backup-count";
+import { lateCopies } from "@/lib/server/copies";
 import { db } from "@/lib/server/db";
 import { overduePolicies } from "@/lib/server/overdue";
 import { getWorkerSeenAt } from "@/lib/server/settings";
@@ -17,7 +19,7 @@ export async function getOverview() {
   const onlineSince = new Date(now - ONLINE_WINDOW_MS);
   const dayAgo = new Date(now - 24 * 60 * 60_000);
 
-  const [servers, online, storage, policies, paused, runs24, failed24, verified] =
+  const [servers, online, storage, policies, paused, runs24, failed24, verified, backups] =
     await Promise.all([
       db.server.count(),
       db.server.count({ where: { lastSeenAt: { gte: onlineSince } } }),
@@ -28,9 +30,9 @@ export async function getOverview() {
       db.job.count({ where: { createdAt: { gte: dayAgo }, status: "FAILED" } }),
       db.artifact.aggregate({
         where: { status: "VERIFIED" },
-        _count: { _all: true },
         _sum: { size: true },
       }),
+      backupCounts(),
     ]);
 
   return {
@@ -38,7 +40,7 @@ export async function getOverview() {
     storage: { total: storage },
     policies: { total: policies, paused },
     runs24: { total: runs24, failed: failed24 },
-    verified: { count: verified._count._all, bytes: Number(verified._sum.size ?? 0) },
+    verified: { count: [...backups.values()].reduce((sum, n) => sum + n, 0), bytes: Number(verified._sum.size ?? 0) },
   };
 }
 
@@ -50,10 +52,11 @@ export type Alert =
   | { kind: "policyFailed"; id: string; name: string; jobId: string; error: string | null }
   | { kind: "testFailed"; id: string; name: string; jobId: string }
   | { kind: "missing"; id: string; name: string; count: number }
+  | { kind: "copyMissing"; id: string; name: string; storage: string }
   | { kind: "policyStale"; id: string; name: string; since: Date | null };
 
 export async function getAlerts(now = new Date()): Promise<Alert[]> {
-  const [workerSeenAt, storages, servers, policies, missing, overdue, tested] = await Promise.all([
+  const [workerSeenAt, storages, servers, policies, missing, overdue, late, tested] = await Promise.all([
     getWorkerSeenAt(),
     db.storageConnection.findMany({ where: { status: "FAILED" }, select: { id: true, name: true, lastError: true } }),
     db.server.findMany({
@@ -82,6 +85,7 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
     }),
     db.artifact.groupBy({ by: ["policyId"], where: { status: "MISSING" }, _count: { _all: true } }),
     overduePolicies(now),
+    lateCopies(now),
     db.backupPolicy.findMany({
       where: { testEvery: { not: "OFF" } },
       select: {
@@ -120,6 +124,7 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
   for (const m of missing) {
     alerts.push({ kind: "missing", id: m.policyId, name: names.get(m.policyId) ?? "", count: m._count._all });
   }
+  for (const p of late) alerts.push({ kind: "copyMissing", ...p });
   for (const p of overdue) alerts.push({ kind: "policyStale", id: p.id, name: p.name, since: p.lastBackupAt });
   return alerts;
 }

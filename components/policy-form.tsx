@@ -229,10 +229,29 @@ export function PolicyForm({
             label={t.backups.storage}
             placeholder={t.backups.choose}
             value={values.storageId}
-            onChange={(e) => set("storageId", e.target.value)}
+            onChange={(e) =>
+              setValues((current) => ({
+                ...current,
+                storageId: e.target.value,
+                secondStorageId: current.secondStorageId === e.target.value ? "" : current.secondStorageId,
+              }))
+            }
             options={storage.map((s) => ({ value: s.id, label: `${s.name} · ${s.bucket}` }))}
             error={errorFor("storageId")}
           />
+          {(storage.length > 1 || values.secondStorageId) && (
+            <SelectField
+              label={t.backups.secondStorage}
+              hint={t.backups.secondStorageHint}
+              value={values.secondStorageId}
+              onChange={(e) => set("secondStorageId", e.target.value)}
+              options={[
+                { value: "", label: t.backups.secondStorageNone },
+                ...storage.filter((s) => s.id !== values.storageId).map((s) => ({ value: s.id, label: `${s.name} · ${s.bucket}` })),
+              ]}
+              error={errorFor("secondStorageId")}
+            />
+          )}
         </Section>
       </div>
 

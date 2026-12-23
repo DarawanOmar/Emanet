@@ -1,4 +1,5 @@
 import type { Prisma, RetentionMode } from "@/lib/generated/prisma/client";
+import { backupKey } from "@/lib/server/backup-count";
 import { audit } from "@/lib/server/audit";
 import { db } from "@/lib/server/db";
 import { filesFor } from "@/lib/server/files";
@@ -36,6 +37,22 @@ export function expiredIds(rule: RetentionRule, points: Point[], now = new Date(
   }
 }
 
+type Copy = { id: string; jobId: string | null; storageId: string; createdAt: Date; restores: unknown[] };
+
+/**
+ * Which copies the policy's rule lets go. The rule counts backups, not files:
+ * one kept in two storages is one backup, and goes from both. In each storage
+ * the policy uses now, the newest verified copy stays whatever the rule says,
+ * so a storage that misses the latest backup isn't emptied.
+ */
+export function expiredCopies(policy: RetentionRule & { storageId: string; secondStorageId: string | null }, verified: Copy[], now = new Date()): Set<string> {
+  const points = new Map(verified.map((copy) => [backupKey(copy), { id: backupKey(copy), createdAt: copy.createdAt }]));
+  const expired = expiredIds(policy, [...points.values()], now);
+  const newestFirst = [...verified].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  const kept = new Set([policy.storageId, policy.secondStorageId].map((id) => newestFirst.find((copy) => copy.storageId === id)?.id));
+  return new Set(verified.filter((copy) => expired.has(backupKey(copy)) && !kept.has(copy.id) && copy.restores.length === 0).map((copy) => copy.id));
+}
+
 /** Verified backups a restore is reading right now: kept until it's done. */
 const inUse = {
   restores: { where: { status: { in: [...ACTIVE_STATUSES] } }, select: { id: true } },
@@ -48,31 +65,38 @@ const inUse = {
 export async function storedBackups(policyId: string, now = new Date()) {
   const policy = await db.backupPolicy.findUnique({
     where: { id: policyId },
-    select: { retentionMode: true, retentionValue: true, autoClean: true },
+    select: { retentionMode: true, retentionValue: true, autoClean: true, storageId: true, secondStorageId: true },
   });
   if (!policy) return null;
   const rows = await db.artifact.findMany({
     where: { policyId, status: { in: ["VERIFIED", "MISSING"] } },
     orderBy: { createdAt: "desc" },
-    select: { id: true, jobId: true, createdAt: true, size: true, status: true, checkedAt: true, ...inUse },
+    select: { id: true, jobId: true, createdAt: true, size: true, status: true, checkedAt: true, storageId: true, storage: { select: { name: true, status: true } }, ...inUse },
   });
   const verified = rows.filter((row) => row.status === "VERIFIED");
-  const expired = expiredIds(policy, verified, now);
-  for (const row of verified) if (row.restores.length > 0) expired.delete(row.id);
+  const expired = expiredCopies(policy, verified, now);
 
-  const items = rows.map((row) => ({
-    id: row.id,
-    jobId: row.jobId,
-    createdAt: row.createdAt,
-    size: Number(row.size),
-    status: row.status,
-    latest: row.id === verified[0]?.id,
-    expired: expired.has(row.id),
-    inUse: row.restores.length > 0,
-  }));
-  const sum = (list: typeof items) => list.reduce((total, item) => total + item.size, 0);
-  const verifiedItems = items.filter((item) => item.status === "VERIFIED");
-  const expiredItems = items.filter((item) => item.expired);
+  /** One item per backup, with its copies. */
+  const backups = new Map<string, typeof rows>();
+  for (const row of rows) backups.set(backupKey(row), [...(backups.get(backupKey(row)) ?? []), row]);
+  const newest = verified[0] && backupKey(verified[0]);
+  const items = [...backups].map(([key, copies]) => {
+    const good = copies.filter((copy) => copy.status === "VERIFIED");
+    // The one to restore from: verified, in a storage that works.
+    const best = good.find((copy) => copy.storage.status !== "FAILED") ?? good[0] ?? copies[0];
+    return {
+      id: best.id,
+      jobId: best.jobId,
+      createdAt: best.createdAt,
+      size: Number(best.size),
+      status: best.status,
+      copies: copies.map((copy) => ({ id: copy.id, storage: copy.storage.name, status: copy.status })),
+      latest: key === newest,
+      expired: copies.some((copy) => expired.has(copy.id)),
+      inUse: copies.some((copy) => copy.restores.length > 0),
+    };
+  });
+  const sum = (list: typeof rows) => list.reduce((total, copy) => total + Number(copy.size), 0);
   // "Each one confirmed since …": the oldest check; null while any one is unchecked.
   const checks = verified.map((row) => row.checkedAt);
   const checkedSince = checks.length > 0 && checks.every(Boolean) ? new Date(Math.min(...checks.map((d) => d!.getTime()))) : null;
@@ -80,11 +104,13 @@ export async function storedBackups(policyId: string, now = new Date()) {
   return {
     autoClean: policy.autoClean,
     items,
-    count: verifiedItems.length,
-    bytes: sum(verifiedItems),
-    missing: items.length - verifiedItems.length,
-    expiredCount: expiredItems.length,
-    expiredBytes: sum(expiredItems),
+    /** The policy keeps every backup in two storages. */
+    twoStorages: !!policy.secondStorageId,
+    count: items.filter((item) => item.status === "VERIFIED").length,
+    bytes: sum(verified),
+    missing: rows.length - verified.length,
+    expiredCount: items.filter((item) => item.expired).length,
+    expiredBytes: sum(verified.filter((copy) => expired.has(copy.id))),
     checkedSince,
   };
 }
@@ -101,23 +127,23 @@ export type CleanResult = {
 };
 
 /**
- * Deletes a policy's expired backups from storage, oldest last. Stops at the
- * first refusal (the connection is likely broken: no point hammering it) and
- * queues a storage alert.
+ * Deletes a policy's expired backups from storage, oldest last. A storage
+ * that refuses is left alone from then on (the connection is likely broken:
+ * no point hammering it), with a storage alert; the other one is still cleaned.
  */
 export async function applyRetention(policyId: string, now = new Date()): Promise<CleanResult | null> {
   const policy = await db.backupPolicy.findUnique({
     where: { id: policyId },
-    select: { name: true, retentionMode: true, retentionValue: true, storage: true },
+    select: { name: true, retentionMode: true, retentionValue: true, storageId: true, secondStorageId: true, storage: true },
   });
   if (!policy) return null;
   const verified = await db.artifact.findMany({
     where: { policyId, status: "VERIFIED" },
     orderBy: { createdAt: "desc" },
-    select: { id: true, createdAt: true, objectKey: true, versionId: true, uploadId: true, size: true, storageId: true, ...inUse },
+    select: { id: true, jobId: true, createdAt: true, objectKey: true, versionId: true, uploadId: true, size: true, storageId: true, ...inUse },
   });
-  const expired = expiredIds(policy, verified, now);
-  const doomed = verified.filter((row) => expired.has(row.id) && row.restores.length === 0);
+  const expired = expiredCopies(policy, verified, now);
+  const doomed = verified.filter((row) => expired.has(row.id));
   const result: CleanResult = { deleted: 0, freedBytes: 0, failed: 0, error: null, policyName: policy.name };
   if (doomed.length === 0) return result;
 
@@ -131,16 +157,25 @@ export async function applyRetention(policyId: string, now = new Date()): Promis
   }
   const opened = new Map([...storages].map(([id, storage]) => [id, filesFor(storage)]));
 
+  const refusing = new Set<string>();
+  /** Backups, not files: one that goes from two storages counts once. */
+  const deleted = new Set<string>();
+  const failed = new Set<string>();
   try {
-    for (const [index, row] of doomed.entries()) {
+    for (const row of doomed) {
       const storage = storages.get(row.storageId);
       const files = opened.get(row.storageId);
       if (!storage || !files) continue;
+      if (refusing.has(storage.id)) {
+        failed.add(backupKey(row));
+        continue;
+      }
       try {
         await files.remove(row);
       } catch (error) {
-        // Already gone is what we wanted, and no error; anything else stops the clean-up.
-        result.failed = doomed.length - index;
+        // Already gone is what we wanted, and no error; anything else stops the clean-up of this storage.
+        refusing.add(storage.id);
+        failed.add(backupKey(row));
         result.error = messageOf(error);
         await notify(
           "STORAGE_ERROR",
@@ -154,20 +189,23 @@ export async function applyRetention(policyId: string, now = new Date()): Promis
           },
           `storage:${storage.id}:delete`,
         );
-        break;
+        continue;
       }
       const marked = await db.artifact.updateMany({
         where: { id: row.id, status: "VERIFIED" },
         data: { status: "DELETED", deletedAt: new Date() },
       });
       if (marked.count === 1) {
-        result.deleted++;
+        deleted.add(backupKey(row));
         result.freedBytes += Number(row.size);
       }
     }
   } finally {
     for (const files of opened.values()) files.close();
   }
+  for (const key of failed) deleted.delete(key);
+  result.deleted = deleted.size;
+  result.failed = failed.size;
   return result;
 }
 

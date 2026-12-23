@@ -201,7 +201,7 @@ Remove the `DEV_S3_*` lines.
 2. **Settings**: turn on two-factor sign-in, and send a test email.
 3. **Storage**: add your bucket and test it, or connect a Google Drive. **Settings → Guides** shows how, step by step.
 4. **Servers**: add a server and run its install command there (it needs Node 20+).
-5. **Backups**: create a policy, and save its passphrase.
+5. **Backups**: create a policy, and save its passphrase. With two storages added, a policy can keep every backup in both.
 6. **Test restores**: switch them on in the policy. Every week or month, the newest backup is restored into a
    temporary place, checked and removed, and you get an alert if that fails.
 

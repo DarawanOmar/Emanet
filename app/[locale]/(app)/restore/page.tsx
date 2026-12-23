@@ -91,7 +91,7 @@ async function RestoreCenter({ searchParams }: Pick<PageProps<"/[locale]/restore
         <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
           {policies.map((policy) => {
             const Icon = policy.sourceType === "DIRECTORY" ? FolderArchive : DatabaseBackup;
-            const more = policy._count.artifacts - policy.artifacts.length;
+            const more = policy.count - policy.artifacts.length;
             return (
               <Panel
                 key={policy.id}
@@ -99,7 +99,7 @@ async function RestoreCenter({ searchParams }: Pick<PageProps<"/[locale]/restore
                 action={
                   more > 0 ? (
                     <Link href={`${base}?policy=${policy.id}`} className={linkClass}>
-                      {fmt(t.restore.showAll, { n: policy._count.artifacts })}
+                      {fmt(t.restore.showAll, { n: policy.count })}
                     </Link>
                   ) : undefined
                 }

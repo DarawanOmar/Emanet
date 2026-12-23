@@ -124,6 +124,16 @@ Status: all phases (0–5) done (2026-12-09). Deploying: [README](../README.md#d
 - **Migrations are written on Windows**, where MySQL lower-cases table names: check each new `migration.sql` for lower-cased table names (`` ALTER TABLE `artifact` ``) and restore their case (`Artifact`), or the migration fails on a Linux server. Prisma 7's `migrate dev` also doesn't regenerate the client: run `prisma generate` after it.
 - **Tested end to end** (2026-12-09) against Laragon MySQL, SeaweedFS and Mailpit, with a stand-in agent driving the real agent API: success and failure emails (failure only once final), offline then back-online, a backup removed from the bucket behind the app's back (→ `MISSING` + alert), a storage with a wrong key (→ failing + one alert, then recovered by the 30-minute retest), a delete refused by storage (backup kept + alert), "Delete expired" and "Check storage" in the browser, auto-clean through the worker, test email, emails in Sorani, and RTL, dark and phone layouts.
 
+## Two storages: rules the code follows (0.3)
+
+- **One backup, two copies.** `BackupPolicy.secondStorageId` is optional. The file is made once and uploaded to one storage after the other; each copy is its own `Artifact` (same `jobId` and `createdAt`), uploaded, checked, verified daily and deleted on its own. Backups are counted per run, not per file.
+- **The second storage must be another place**: not the same bucket at the same endpoint, or the same Drive folder.
+- **One storage failing doesn't fail the backup.** If one copy is verified the run succeeds, with a warning in its log, also when the agent stops or the owner cancels after that. No copy at all is a failed run, and is retried as before.
+- **The missing copy is made from the good one** (`lib/server/copies.ts`, runs of kind `COPY`): the agent downloads the newest backup, checks its SHA-256 and uploads it as it is, still encrypted. The worker queues it when the server is online and idle and both storages work: up to three attempts, 15 minutes and 2 hours apart, then one alert (`COPY_FAILED`, under the storage switch). Choosing a second storage for a policy copies its newest backup there at once; older ones aren't copied. A cancelled copy isn't tried again. A copy that is missing or deleted isn't made again by itself. The overview warns after 6 hours with only one copy.
+- **Keep rule.** It counts backups, and an expired one goes from both storages. The newest verified copy in each storage the policy uses always stays, so a storage that misses the latest backup isn't emptied. A storage that refuses a delete doesn't stop the clean-up of the other.
+- **Restores and test restores** take the copy whose storage works; the restore page links to the other one.
+- **Agents before 0.7.0** upload to the first storage only. The run's log says so, and the second copy follows once the agent has updated.
+
 ## Restore: rules the code follows (Phase 4)
 
 - **Where from, where to.** Any verified backup, onto any server whose agent is 0.3.0 or newer (older agents are refused before queueing, and refuse the job if one slips through). One job per policy at a time: a restore and a backup of the same policy never overlap, and retention never deletes a backup a restore is reading.

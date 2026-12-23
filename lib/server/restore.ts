@@ -12,6 +12,7 @@ import type { ErrorKey } from "@/lib/action-types";
 import { insideFolder, isProtectedFolder } from "@/lib/protected-folders";
 import type { Artifact, RestoreMode, SourceType, StorageConnection } from "@/lib/generated/prisma/client";
 import { openSecret, sealSecret } from "@/lib/server/crypto";
+import { backupCounts, backupKey } from "@/lib/server/backup-count";
 import { db } from "@/lib/server/db";
 import { fileLink } from "@/lib/server/file-links";
 import { ACTIVE_STATUSES, logJob, notifyRestore, type JobFailure } from "@/lib/server/jobs";
@@ -189,6 +190,14 @@ export async function enqueueRestore(
   return { ok: true, jobId: queued, policyName: policy.name };
 }
 
+/** A fresh link for an agent, for a restore or a copy. */
+export async function downloadFor(artifact: Parameters<typeof linkTo>[0]): Promise<DownloadResponse> {
+  return {
+    url: await linkTo(artifact, AGENT_LINK_SECONDS),
+    expiresAt: new Date(Date.now() + AGENT_LINK_SECONDS * 1000).toISOString(),
+  };
+}
+
 /** A link to the backup file: straight from the bucket, or through the app for Google Drive. */
 async function linkTo(artifact: Pick<Artifact, "id" | "objectKey" | "versionId"> & { storage: StorageConnection }, seconds: number, filename?: string) {
   const { storage } = artifact;
@@ -279,38 +288,31 @@ export async function restoreSpecFor(jobId: string): Promise<RestoreJobSpec> {
       encrypted: artifact.encrypted,
       createdAt: artifact.createdAt.toISOString(),
     },
-    download: {
-      url: await linkTo(artifact, AGENT_LINK_SECONDS),
-      expiresAt: new Date(Date.now() + AGENT_LINK_SECONDS * 1000).toISOString(),
-    },
+    download: await downloadFor(artifact),
     encryption: artifact.encrypted && p.passphraseEnc ? { passphrase: openSecret(p.passphraseEnc) } : null,
   };
 }
 
 const refuse = (status: JobFailure["status"], error: string, message: string): JobFailure => ({ ok: false, status, error, message });
 
-async function runningRestore(serverId: string, jobId: string) {
+async function runningDownload(serverId: string, jobId: string) {
   const job = await db.job.findFirst({
     where: { id: jobId, serverId },
     select: { id: true, kind: true, status: true, sourceArtifact: { include: { storage: true } } },
   });
   if (!job) return refuse(404, "jobNotFound", "No such job for this server.");
-  if (job.kind !== "RESTORE") return refuse(409, "notRestore", "This job isn't a restore.");
+  if (job.kind === "BACKUP") return refuse(409, "notRestore", "This job downloads nothing.");
   if (job.status !== "RUNNING") return refuse(409, "jobNotRunning", "This job is no longer running.");
   return job;
 }
 
 /** A fresh link to the backup file, for a download that outlived the first one. */
 export async function freshDownload(serverId: string, jobId: string): Promise<({ ok: true } & DownloadResponse) | JobFailure> {
-  const job = await runningRestore(serverId, jobId);
+  const job = await runningDownload(serverId, jobId);
   if ("ok" in job) return job;
   const artifact = job.sourceArtifact;
   if (!artifact || artifact.status !== "VERIFIED") return refuse(409, "backupUnavailable", "The backup is no longer available.");
-  return {
-    ok: true,
-    url: await linkTo(artifact, AGENT_LINK_SECONDS),
-    expiresAt: new Date(Date.now() + AGENT_LINK_SECONDS * 1000).toISOString(),
-  };
+  return { ok: true, ...(await downloadFor(artifact)) };
 }
 
 const text = (value: unknown, max: number) => (typeof value === "string" ? value.slice(0, max) : "");
@@ -378,6 +380,7 @@ const pointSelect = { id: true, createdAt: true, size: true, encrypted: true, ch
 
 /** Policies with verified backups, each with its newest restore points. */
 export async function restorePoints(options: { policyId?: string; perPolicy?: number } = {}) {
+  const perPolicy = options.perPolicy ?? 5;
   const rows = await db.backupPolicy.findMany({
     where: { ...(options.policyId ? { id: options.policyId } : {}), artifacts: { some: { status: "VERIFIED" } } },
     orderBy: { name: "asc" },
@@ -391,16 +394,26 @@ export async function restorePoints(options: { policyId?: string; perPolicy?: nu
       artifacts: {
         where: { status: "VERIFIED" },
         orderBy: { createdAt: "desc" },
-        take: options.perPolicy ?? 5,
-        select: pointSelect,
+        // Each may be there twice, once per storage.
+        take: perPolicy * 2,
+        select: { ...pointSelect, storage: { select: { status: true } } },
       },
-      _count: { select: { artifacts: { where: { status: "VERIFIED" } } } },
     },
   });
-  return rows.map((row) => ({
-    ...row,
-    artifacts: row.artifacts.map((a) => ({ ...a, size: Number(a.size) })),
-  }));
+  const counts = await backupCounts();
+  return rows.map((row) => {
+    const points = new Map<string, (typeof row.artifacts)[number]>();
+    for (const copy of row.artifacts) {
+      const known = points.get(backupKey(copy));
+      // The copy to restore from is one whose storage works.
+      if (!known || (known.storage.status === "FAILED" && copy.storage.status !== "FAILED")) points.set(backupKey(copy), copy);
+    }
+    return {
+      ...row,
+      count: counts.get(row.id) ?? 0,
+      artifacts: [...points.values()].slice(0, perPolicy).map((a) => ({ ...a, size: Number(a.size) })),
+    };
+  });
 }
 
 export type RestorePolicy = Awaited<ReturnType<typeof restorePoints>>[number];
@@ -420,11 +433,15 @@ export async function getRestorePoint(artifactId: string) {
   });
   if (!artifact) return null;
   const { source, known } = await sourceOfArtifact(artifact);
-  const [newest, servers] = await Promise.all([
+  const [newest, otherCopies, servers] = await Promise.all([
     db.artifact.findFirst({
       where: { policyId: artifact.policy.id, status: "VERIFIED" },
       orderBy: { createdAt: "desc" },
-      select: { id: true },
+      select: { id: true, jobId: true },
+    }),
+    db.artifact.findMany({
+      where: { jobId: artifact.jobId ?? "", id: { not: artifact.id }, status: "VERIFIED" },
+      select: { id: true, storage: { select: { name: true } } },
     }),
     db.server.findMany({
       orderBy: { createdAt: "asc" },
@@ -440,7 +457,9 @@ export async function getRestorePoint(artifactId: string) {
   return {
     ...artifact,
     size: Number(artifact.size),
-    latest: newest?.id === artifact.id,
+    latest: !!newest && backupKey(newest) === backupKey(artifact),
+    /** The same backup in the policy's other storage. */
+    otherCopies,
     source,
     /** False: the policy was edited since, and this older backup doesn't say what it was made from. */
     sourceKnown: known,

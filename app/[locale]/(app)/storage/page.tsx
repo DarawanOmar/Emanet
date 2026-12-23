@@ -48,7 +48,7 @@ async function Storage({ searchParams }: Pick<PageProps<"/[locale]/storage">, "s
       ? fmt(t.storage.checked, { time: formatRelative(t, row.lastCheckedAt) })
       : null,
     lastError: row.lastError,
-    policies: row._count.policies,
+    policies: row._count.policies + row._count.secondPolicies,
   }));
   return <StorageScreen rows={rows} redirectUri={redirectUri()} driveResult={driveResult} />;
 }

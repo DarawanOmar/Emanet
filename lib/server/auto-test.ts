@@ -53,8 +53,9 @@ export async function queueDueTests(now = new Date()) {
       artifacts: {
         where: { status: "VERIFIED" },
         orderBy: { createdAt: "desc" },
-        take: 1,
-        select: { id: true, storage: { select: { status: true } } },
+        // The newest backup, and its copy in the other storage.
+        take: 2,
+        select: { id: true, jobId: true, storage: { select: { status: true } } },
       },
       jobs: {
         where: { kind: "RESTORE", trigger: "SCHEDULE" },
@@ -68,9 +69,10 @@ export async function queueDueTests(now = new Date()) {
   const taken = new Set<string>();
   let queued = 0;
   for (const policy of due) {
-    const [artifact] = policy.artifacts;
-    // A storage that's failing has its own alert, and would only fail the test.
-    if (policy.testEvery === "OFF" || taken.has(policy.serverId) || !artifact || artifact.storage.status === "FAILED") continue;
+    const [newest] = policy.artifacts;
+    // A storage that's failing has its own alert, and would only fail the test: the other copy is used, if there is one.
+    const artifact = policy.artifacts.find((copy) => (copy === newest || (copy.jobId && copy.jobId === newest.jobId)) && copy.storage.status !== "FAILED");
+    if (policy.testEvery === "OFF" || taken.has(policy.serverId) || !artifact) continue;
     if (now.getTime() - policy.nextTestAt!.getTime() < PATIENCE_MS) {
       const soon = await db.backupPolicy.count({
         where: { serverId: policy.serverId, paused: false, nextRunAt: { lte: new Date(now.getTime() + QUIET_MS) } },

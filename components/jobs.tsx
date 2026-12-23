@@ -14,11 +14,14 @@ import { cx } from "@/components/ui";
 const BACKUP_STAGES: JobStage[] = ["PREPARE", "CREATE", "PROTECT", "TRANSFER", "VERIFY"];
 const RESTORE_STAGES = ["PREPARE", "TRANSFER", "VERIFY", "RESTORE"] as const satisfies readonly JobStage[];
 
+const COPY_STAGES = ["PREPARE", "TRANSFER", "VERIFY"] as const satisfies readonly JobStage[];
+
 /** A stage's name: a restore's TRANSFER is a download, a backup's an upload. */
 export function stageName(t: Dict, kind: JobKind, stage: JobStage) {
   if (kind === "RESTORE" && stage in t.jobs.restoreStageNames) {
     return t.jobs.restoreStageNames[stage as (typeof RESTORE_STAGES)[number]];
   }
+  if (kind === "COPY" && stage in t.jobs.copyStageNames) return t.jobs.copyStageNames[stage as (typeof COPY_STAGES)[number]];
   return t.jobs.stages[stage];
 }
 
@@ -124,6 +127,7 @@ export function JobItem({
               {title === "policy" ? job.policy.name : formatDateTime(t, when, timezone)}
             </span>
             <JobStatusPill t={t} status={job.status} stopping={job.cancelRequested} />
+            {job.kind === "COPY" && <Pill tone="brand">{t.jobs.kindCopy}</Pill>}
             {job.kind === "RESTORE" && (
               <Pill tone="brand">
                 {t.jobs.kindRestore}
@@ -169,7 +173,8 @@ function stepStates(job: Pick<JobDetail, "status" | "stage">, stages: readonly J
 
 /**
  * Prepare → Create → Protect → Upload → Verify for a backup, Prepare →
- * Download → Verify → Restore for a restore, with where the run is (or stopped).
+ * Download → Verify → Restore for a restore, Prepare → Copy → Verify for a
+ * copy to the second storage, with where the run is (or stopped).
  */
 export function StageTimeline({
   t,
@@ -181,12 +186,14 @@ export function StageTimeline({
   encrypted: boolean;
 }) {
   const restore = job.kind === "RESTORE";
-  const stages: readonly JobStage[] = restore ? RESTORE_STAGES : BACKUP_STAGES;
+  const stages: readonly JobStage[] = restore ? RESTORE_STAGES : job.kind === "COPY" ? COPY_STAGES : BACKUP_STAGES;
   const states = stepStates(job, stages);
   const hint = (stage: JobStage) =>
     restore
       ? t.jobs.restoreStageHints[stage as (typeof RESTORE_STAGES)[number]]
-      : stage === "CREATE" && !encrypted
+      : job.kind === "COPY"
+        ? t.jobs.copyStageHints[stage as (typeof COPY_STAGES)[number]]
+        : stage === "CREATE" && !encrypted
         ? t.jobs.createPlainHint
         : t.jobs.stageHints[stage];
   return (

@@ -52,6 +52,7 @@ export type NotificationData = {
     policies?: string[];
     at: string;
   };
+  COPY_FAILED: { jobId: string; policyName: string; serverName: string; storageName: string; attempts: number; error: string; at: string };
   WORKER_DOWN: { lastSeenAt: string | null };
   WORKER_UP: { at: string };
 };
@@ -157,6 +158,16 @@ function content<K extends NotificationKind>(t: Dict, kind: K, raw: Notification
         subject: fmt(t.emails.overdueSubject, vars),
         lines: [fmt(d.lastBackupAt ? t.emails.overdueBody : t.emails.overdueNeverBody, vars), t.emails.overdueCheck],
         link: `${base}/backups/${d.policyId}`,
+      };
+    }
+    case "COPY_FAILED": {
+      const d = raw as NotificationData["COPY_FAILED"];
+      const vars = { policy: d.policyName, server: d.serverName, storage: d.storageName, n: d.attempts, time: at(d.at) };
+      return {
+        subject: fmt(t.emails.copyFailedSubject, vars),
+        lines: [fmt(t.emails.copyFailedBody, vars), t.emails.copyFailedNext],
+        details: d.error,
+        link: `${base}/history/${d.jobId}`,
       };
     }
     case "WORKER_DOWN": {

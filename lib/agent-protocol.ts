@@ -101,6 +101,23 @@ export type BackupJobSpec = {
   compressionLevel: number;
   /** null: stored as plain gzip. */
   encryption: { passphrase: string } | null;
+  /** Where the file goes, one after the other; each upload names its storage. Agents before 0.7.0 don't know it and upload once. */
+  storages?: Array<{ id: string; name: string }>;
+};
+
+/** Two storages per policy, and COPY jobs, need agents from this version on. */
+export const COPY_MIN_AGENT = "0.7.0";
+
+/** A backup that is in one storage, to be copied to another: downloaded, checked, and uploaded as it is. */
+export type CopyJobSpec = {
+  id: string;
+  kind: "COPY";
+  policy: { id: string; name: string };
+  /** The name of the storage it comes from. */
+  from: string;
+  to: { id: string; name: string };
+  artifact: RestoreJobSpec["artifact"] & { partSize: number; partMd5s: string[] };
+  download: DownloadResponse;
 };
 
 /** A restore runs on agents from this version on; older ones refuse the job. */
@@ -155,11 +172,11 @@ export type RestoreJobSpec = {
   encryption: { passphrase: string } | null;
 };
 
-export type JobSpec = BackupJobSpec | RestoreJobSpec;
+export type JobSpec = BackupJobSpec | RestoreJobSpec | CopyJobSpec;
 
 export type ClaimResponse = { job: JobSpec | null };
 
-/** POST /jobs/:id/download → a fresh presigned GET for a restore's backup file. */
+/** POST /jobs/:id/download → a fresh presigned GET for the backup file of a restore or a copy. */
 export type DownloadResponse = { url: string; expiresAt: string };
 
 /** POST /jobs/:id/restored: the restore is done (and, for TEST, cleaned up). */
@@ -198,6 +215,8 @@ export type UploadRequest = {
   /** "sql.gz" (MySQL, PostgreSQL) | "tar.gz" (folder), plus ".enc" when encrypted */
   format: string;
   encrypted: boolean;
+  /** One of the job's `storages`; left out: the first. */
+  storageId?: string;
 };
 /**
  * Presigned PUT URLs, one per part. Each request must carry the part's
@@ -217,7 +236,12 @@ export type UploadResponse = {
   resumable?: { url: string };
 };
 
-export type CompleteRequest = { parts: Array<{ partNumber: number; etag: string }> };
+export type CompleteRequest = {
+  parts: Array<{ partNumber: number; etag: string }>;
+  storageId?: string;
+  /** Another storage follows: the job goes on, whether or not this upload is good. */
+  more?: boolean;
+};
 export type CompleteResponse = { status: "VERIFIED"; checks: string[] };
 
 export type FailRequest = {

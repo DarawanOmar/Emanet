@@ -85,6 +85,18 @@ async function RestorePointScreen({ params }: Pick<PageProps<"/[locale]/restore/
                     </span>
                   ),
                 },
+                ...(point.otherCopies.length > 0
+                  ? [
+                      {
+                        label: t.restore.otherCopy,
+                        value: point.otherCopies.map((copy) => (
+                          <Link key={copy.id} href={`/${locale}/restore/${copy.id}`} className={linkClass}>
+                            {copy.storage.name}
+                          </Link>
+                        )),
+                      },
+                    ]
+                  : []),
                 {
                   label: t.jobs.checkedInStorage,
                   value: point.checkedAt ? formatRelative(t, point.checkedAt) : <span className="text-ink-3">—</span>,

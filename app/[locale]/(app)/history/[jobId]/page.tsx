@@ -43,9 +43,9 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
   const active = job.status === "QUEUED" || job.status === "RUNNING";
   const restore = job.kind === "RESTORE";
   const source = job.sourceArtifact;
+  const copy = job.kind === "COPY";
   const canRestore = !restore && job.artifact?.status === "VERIFIED";
   const duration = runDuration(job);
-  const artifact = job.artifact;
   const linkClass = "font-semibold underline decoration-gold decoration-2 underline-offset-4";
   const at = (date: Date | null) => (date ? formatDateTime(t, date, timezone) : <span className="text-ink-3">—</span>);
 
@@ -60,6 +60,8 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
             {t.jobs.kindRestore}
             {job.restoreMode && ` · ${t.jobs.restoreModes[job.restoreMode]}`}
           </Pill>
+        ) : copy ? (
+          <Pill tone="brand">{t.jobs.kindCopy}</Pill>
         ) : (
           <Pill>{t.jobs.triggers[job.trigger]}</Pill>
         )}
@@ -67,7 +69,7 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
       </div>
 
       <div className="animate-rise space-y-5">
-        {(active || restore || canRestore || job.status !== "SUCCEEDED") && (
+        {(active || restore || canRestore || (!copy && job.status !== "SUCCEEDED")) && (
           <div className="flex flex-wrap gap-2">
             {active ? (
               <CancelJobButton jobId={job.id} name={job.policy.name} stopping={job.cancelRequested} />
@@ -80,7 +82,7 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
               )
             ) : (
               <>
-                {job.status !== "SUCCEEDED" && <RunNowButton policyId={job.policy.id} variant="soft" />}
+                {!copy && job.status !== "SUCCEEDED" && <RunNowButton policyId={job.policy.id} variant="soft" />}
                 {canRestore && job.artifact && (
                   <ButtonLink href={`/${locale}/restore/${job.artifact.id}`} variant="soft" size="sm">
                     <ArchiveRestore aria-hidden className="size-4" />
@@ -125,7 +127,7 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
 
         <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
           <Panel title={t.jobs.stagesTitle}>
-            <StageTimeline t={t} job={job} encrypted={artifact?.encrypted ?? job.policy.encrypt} />
+            <StageTimeline t={t} job={job} encrypted={job.artifact?.encrypted ?? job.policy.encrypt} />
           </Panel>
 
           <div className="space-y-5">
@@ -189,6 +191,21 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
                           : []),
                       ]
                     : []),
+                  ...(copy
+                    ? [
+                        {
+                          label: t.jobs.restoreFrom,
+                          value: source ? (
+                            <Link href={`/${locale}/restore/${source.id}`} className={linkClass}>
+                              {formatDateTime(t, source.createdAt, timezone)}
+                            </Link>
+                          ) : (
+                            at(null)
+                          ),
+                        },
+                        { label: t.jobs.copyTo, value: job.copyTo ?? at(null) },
+                      ]
+                    : []),
                   ...(job.scheduledFor ? [{ label: t.jobs.scheduledFor, value: at(job.scheduledFor) }] : []),
                   { label: t.jobs.queued, value: at(job.createdAt) },
                   { label: t.jobs.started, value: at(job.claimedAt) },
@@ -209,8 +226,8 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
               />
             </Panel>
 
-            {artifact && (
-              <Panel title={t.jobs.file} action={<ArtifactStatusPill t={t} status={artifact.status} />}>
+            {job.artifacts.map((artifact) => (
+              <Panel key={artifact.id} title={t.jobs.file} action={<ArtifactStatusPill t={t} status={artifact.status} />}>
                 <Facts
                   items={[
                     { label: t.jobs.size, value: <span className="num">{formatBytes(artifact.size)}</span> },
@@ -238,7 +255,7 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
                   ]}
                 />
               </Panel>
-            )}
+            ))}
           </div>
         </div>
 

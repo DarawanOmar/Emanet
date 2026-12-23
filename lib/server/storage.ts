@@ -100,7 +100,7 @@ export const storagePublicSelect = {
   lastCheckedAt: true,
   lastError: true,
   createdAt: true,
-  _count: { select: { policies: true } },
+  _count: { select: { policies: true, secondPolicies: true } },
 } as const;
 
 export function listStorage() {
@@ -167,10 +167,10 @@ export async function updateStorage(id: string, data: StorageInput): Promise<{ o
 export async function deleteStorage(id: string): Promise<{ ok: true; name: string } | Invalid> {
   const storage = await db.storageConnection.findUnique({
     where: { id },
-    select: { name: true, _count: { select: { policies: true, artifacts: true } } },
+    select: { name: true, _count: { select: { policies: true, secondPolicies: true, artifacts: true } } },
   });
   if (!storage) return { ok: false, error: "notFound" };
-  if (storage._count.policies > 0 || storage._count.artifacts > 0) {
+  if (storage._count.policies + storage._count.secondPolicies > 0 || storage._count.artifacts > 0) {
     return { ok: false, error: "storageInUse" };
   }
   await db.storageConnection.delete({ where: { id } });

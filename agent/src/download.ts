@@ -38,7 +38,7 @@ function idleGuard(parent: AbortSignal, idleMs: number) {
  * against it while the file keeps growing; only an outage longer than
  * RETRY_WINDOW_MS ends it. Returns the SHA-256.
  */
-export async function downloadFile(options: { api: Api; job: RestoreJobSpec; file: string; reporter: Reporter }) {
+export async function downloadFile(options: { api: Api; job: Pick<RestoreJobSpec, "id" | "artifact" | "download">; file: string; reporter: Reporter }) {
   const { api, job, file, reporter } = options;
   const size = job.artifact.size;
   let url = job.download.url;

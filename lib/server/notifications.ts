@@ -44,6 +44,7 @@ const SWITCH: Record<NotificationKind, "onFailure" | "onSuccess" | "onOffline" |
   AGENT_OFFLINE: "onOffline",
   AGENT_ONLINE: "onOffline",
   STORAGE_ERROR: "onStorage",
+  COPY_FAILED: "onStorage",
   WORKER_DOWN: "onOffline",
   WORKER_UP: "onOffline",
 };

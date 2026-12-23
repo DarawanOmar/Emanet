@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { Check, X } from "lucide-react";
 import { AutoRefresh } from "@/components/app-events";
 import { CheckStorageButton, DeleteExpiredButton } from "@/components/backup-actions";
 import { BackLink } from "@/components/back-link";
@@ -132,9 +133,16 @@ async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[polic
                 {
                   label: t.backups.storage,
                   value: (
-                    <span>
-                      {policy.storage.name} · <bdi className="code">{policy.storage.bucket}</bdi>
-                    </span>
+                    <>
+                      {[policy.storage, policy.secondStorage].map(
+                        (storage) =>
+                          storage && (
+                            <span key={storage.id} className="block">
+                              {storage.name} · <bdi className="code">{storage.bucket}</bdi>
+                            </span>
+                          ),
+                      )}
+                    </>
                   ),
                 },
               ]}
@@ -188,7 +196,7 @@ async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[polic
           <Panel title={t.backups.sectionKeep}>
             <p className="font-semibold">{retentionText(t, policy)}</p>
             {policy.autoClean && <p className="mt-1 text-sm text-ink-2">{t.backups.autoCleanOn}</p>}
-            <p className="mt-3 text-sm text-ink-3">{fmt(t.backups.backupsStored, { n: policy._count.artifacts })}</p>
+            <p className="mt-3 text-sm text-ink-3">{fmt(t.backups.backupsStored, { n: stored?.count ?? 0 })}</p>
           </Panel>
         </div>
 
@@ -198,7 +206,7 @@ async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[polic
             locale={locale}
             stored={stored}
             timezone={timezone}
-            policy={{ id: policy.id, name: policy.name, storage: policy.storage.name }}
+            policy={{ id: policy.id, name: policy.name, storage: [policy.storage, policy.secondStorage].flatMap((s) => (s ? [s.name] : [])).join(" + ") }}
           />
         )}
       </div>
@@ -276,6 +284,20 @@ function StoredPanel({
                   <span className="num text-sm text-ink-3">{formatBytes(item.size)}</span>
                   {item.latest && <Pill tone="pos">{t.backups.latest}</Pill>}
                   {item.expired && <Pill tone="warn">{t.backups.expired}</Pill>}
+                  {(stored.twoStorages || item.copies.length > 1) && (
+                    <span className="flex flex-wrap items-center gap-x-2 text-sm text-ink-3">
+                      {item.copies.map((copy) => (
+                        <span key={copy.id} className="inline-flex items-center gap-1">
+                          {copy.status === "VERIFIED" ? (
+                            <Check aria-label={t.jobs.artifactStatus.VERIFIED} className="size-3.5 text-pos" />
+                          ) : (
+                            <X aria-label={t.jobs.artifactStatus[copy.status]} className="size-3.5 text-neg" />
+                          )}
+                          <bdi>{copy.storage}</bdi>
+                        </span>
+                      ))}
+                    </span>
+                  )}
                   {item.inUse && <Pill tone="live">{t.backups.inUse}</Pill>}
                   {item.status === "MISSING" && <ArtifactStatusPill t={t} status="MISSING" />}
                 </div>

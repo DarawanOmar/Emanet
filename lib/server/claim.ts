@@ -1,12 +1,13 @@
 import { DRIVE_MIN_AGENT, POSTGRES_MIN_AGENT, versionAtLeast, type JobSpec } from "@/lib/agent-protocol";
+import { copySpecFor } from "@/lib/server/copies";
 import { db } from "@/lib/server/db";
 import { backupSpecFor, finishFailed, logJob } from "@/lib/server/jobs";
 import { restoreSpecFor } from "@/lib/server/restore";
 import { savedSource } from "@/lib/server/source";
 
 /**
- * The next queued run for this server, now marked running: a backup or a
- * restore. The agent asks only when it's idle, so a run still marked
+ * The next queued run for this server, now marked running: a backup, a
+ * restore, or a copy to the second storage. The agent asks only when it's idle, so a run still marked
  * running here was cut off by an agent restart: it is failed first (and
  * retried if it was a scheduled backup).
  */
@@ -48,7 +49,8 @@ export async function claimJob(serverId: string): Promise<JobSpec | null> {
       continue;
     }
     try {
-      const spec = next.kind === "RESTORE" ? await restoreSpecFor(next.id) : await backupSpecFor(next.id);
+      const spec =
+        next.kind === "RESTORE" ? await restoreSpecFor(next.id) : next.kind === "COPY" ? await copySpecFor(next.id) : await backupSpecFor(next.id);
       await logJob(next.id, [{ level: "INFO", stage: "PREPARE", message: "The agent picked it up." }]);
       return spec;
     } catch (error) {

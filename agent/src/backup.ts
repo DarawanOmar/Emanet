@@ -11,21 +11,17 @@ import {
   partSizeFor,
   type BackupJobSpec,
   type BackupSource,
-  type CompleteRequest,
-  type CompleteResponse,
   type Stage,
   type UploadRequest,
-  type UploadResponse,
 } from "../../lib/agent-protocol";
 import type { Api } from "./api";
 import { createEncryptor } from "./crypto";
 import { bytes, errorMessage } from "./log";
 import { CanceledError, Reporter, SetupError } from "./reporter";
-import { FIRST_TRY_WINDOW_MS, RETRY_WINDOW_MS } from "./retry";
+import { sendFile } from "./send";
 import { freeBytes, watchDisk } from "./system";
 import { dumpArgs as pgDumpArgs, majorOf, pgDumpFor, pgEnv, pgHint, pgQuery, psqlTool, withHint, writePgPass } from "./postgres";
 import { dumpArgs, dumpTool, setupProblem, tarTool, writeLogin } from "./tools";
-import { uploadParts, uploadResumable } from "./upload";
 
 /** The agent is shutting down (service stop or restart) in the middle of a run. */
 export class StoppedError extends Error {
@@ -235,7 +231,7 @@ async function partChecksums(file: string, size: number, partSize: number, repor
 
 /**
  * One backup run, start to finish: prepare, create (dump → gzip → encrypt →
- * file), checksums, upload, and the app's verification. Any failure is
+ * file), checksums, then for each storage the upload and the app's verification. Any failure is
  * reported to the app, which decides whether to try again later.
  */
 export async function runBackup(api: Api, job: BackupJobSpec, workDir: string, reporter: Reporter) {
@@ -278,8 +274,6 @@ export async function runBackup(api: Api, job: BackupJobSpec, workDir: string, r
     const md5s = await partChecksums(file, created.size, partSize, reporter);
     reporter.log("INFO", `SHA-256 ${created.sha256}; ${md5s.length} part(s) of up to ${bytes(partSize)}.`);
 
-    enter("TRANSFER");
-    await reporter.flush(true);
     const request: UploadRequest = {
       size: created.size,
       sha256: created.sha256,
@@ -288,22 +282,31 @@ export async function runBackup(api: Api, job: BackupJobSpec, workDir: string, r
       format,
       encrypted: !!job.encryption,
     };
-    const askForUpload = (patienceMs: number) =>
-      api.post<UploadResponse>(`/jobs/${job.id}/upload`, request, { retries: 3, patienceMs });
-    const upload = await askForUpload(FIRST_TRY_WINDOW_MS);
-    const uploadStarted = Date.now();
-    const renew = () => askForUpload(RETRY_WINDOW_MS);
-    let parts: CompleteRequest["parts"] = [];
-    if (upload.resumable) await uploadResumable({ file, size: created.size, pieceSize: partSize, url: upload.resumable.url, renew, reporter });
-    else parts = await uploadParts({ file, size: created.size, partSize, md5s, upload, renew, reporter });
-    const seconds = Math.max(1, (Date.now() - uploadStarted) / 1000);
-    reporter.log("INFO", `Uploaded ${bytes(created.size)} in ${Math.round(seconds)} s (${bytes(created.size / seconds)}/s).`);
-
-    enter("VERIFY");
-    await reporter.flush(true);
-    const verified = await api.post<CompleteResponse>(`/jobs/${job.id}/complete`, { parts }, { retries: 2, timeoutMs: 120_000, patienceMs: RETRY_WINDOW_MS });
+    // An app from before 0.3.0 names no storages: one upload, to wherever it says.
+    const storages: Array<{ id?: string; name: string }> = job.storages?.length ? job.storages : [{ name: "storage" }];
+    const failures: Array<{ name: string; error: unknown }> = [];
+    let lastFailed = false;
+    for (const [index, storage] of storages.entries()) {
+      const more = index < storages.length - 1;
+      if (storages.length > 1) reporter.log("INFO", `Storage ${index + 1} of ${storages.length}: ${storage.name}.`);
+      try {
+        const verified = await sendFile({ api, jobId: job.id, file, request: { ...request, storageId: storage.id }, more, reporter, enter });
+        lastFailed = false;
+        reporter.log("INFO", `Verified by the app: ${verified.checks.join(" ")}`);
+      } catch (error) {
+        if (reporter.signal.aborted) throw error;
+        lastFailed = true;
+        failures.push({ name: storage.name, error });
+        if (more) reporter.log("ERROR", `${storage.name}: ${errorMessage(error)} Going on with the next storage.`);
+      }
+    }
+    // The app counts the run as a backup if any storage has it, and has it copied to the other later.
+    if (lastFailed) {
+      if (failures.length === 1) throw failures[0].error;
+      const message = failures.map(({ name, error }) => `${name}: ${errorMessage(error)}`).join(" | ");
+      throw failures.every(({ error }) => error instanceof SetupError) ? new SetupError(message) : new Error(message);
+    }
     await reporter.stop();
-    reporter.log("INFO", `Verified by the app: ${verified.checks.join(" ")}`);
   } catch (caught) {
     const reason = reporter.signal.aborted ? reporter.signal.reason : caught;
     const canceled = reason instanceof CanceledError;

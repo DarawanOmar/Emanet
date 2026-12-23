@@ -13,6 +13,7 @@ import {
 } from "../../lib/agent-protocol";
 import { Api, AppError } from "./api";
 import { runBackup, StoppedError } from "./backup";
+import { runCopy } from "./copy";
 import { runRestore } from "./restore";
 import { DEFAULT_CONFIG_PATH, WORK_DIR, loadConfig, saveConfig, setting } from "./config";
 import { createDecryptor } from "./crypto";
@@ -188,6 +189,7 @@ async function run() {
       try {
         if (claimed.kind === "BACKUP") await runBackup(api, claimed, WORK_DIR, reporter);
         else if (claimed.kind === "RESTORE") await runRestore(api, claimed, WORK_DIR, reporter);
+        else if (claimed.kind === "COPY") await runCopy(api, claimed, WORK_DIR, reporter);
         else {
           await reporter.stop();
           await api.post(`/jobs/${(claimed as { id: string }).id}/fail`, {

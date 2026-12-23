@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  COPY_MIN_AGENT,
   DRIVE_MIN_AGENT,
   MAX_PART_SIZE,
   MAX_PARTS,
@@ -15,7 +16,7 @@ import {
   type Stage,
   type UploadRequest,
 } from "@/lib/agent-protocol";
-import type { JobKind, JobStage, JobStatus, JobTrigger, Prisma } from "@/lib/generated/prisma/client";
+import type { Artifact, JobKind, JobStage, JobStatus, JobTrigger, Prisma, StorageConnection } from "@/lib/generated/prisma/client";
 import { openSecret } from "@/lib/server/crypto";
 import { db } from "@/lib/server/db";
 import { filesFor, type Seen, type StorageFiles, type StoredFile } from "@/lib/server/files";
@@ -180,6 +181,7 @@ export async function finishFailed(
 ) {
   const now = new Date();
   const error = outcome.error.trim().slice(0, 4000) || "Failed without a message.";
+  if (await closeWithOneCopy(jobId, error, outcome.canceled === true)) return;
   const closed = await db.job.updateMany({
     where: { id: jobId, status: { in: [...ACTIVE_STATUSES] } },
     data: {
@@ -204,7 +206,7 @@ export async function finishFailed(
   if (last?.message !== line) {
     await logJob(jobId, [{ level: outcome.canceled ? "WARN" : "ERROR", message: line, stage: job.stage ?? undefined }]);
   }
-  await dropUpload(jobId);
+  await dropUploads(jobId);
   if (job.kind === "BACKUP") {
     await db.backupPolicy.update({ where: { id: job.policyId }, data: { lastRunAt: now } }).catch(() => undefined);
   }
@@ -233,8 +235,62 @@ export async function finishFailed(
     });
   }
   if (job.kind === "BACKUP") await notifyRun(jobId, "BACKUP_FAILED");
-  else await notifyRestore(jobId, "RESTORE_FAILED");
+  else if (job.kind === "RESTORE") await notifyRestore(jobId, "RESTORE_FAILED");
+  // A copy that failed is queued again by the worker (copies.ts); the alert waits for its last attempt.
+  else if (job.attempt >= job.maxAttempts) await notifyCopyFailed(jobId);
 }
+
+/**
+ * A backup run that breaks off after one storage has its verified file is a
+ * backup all the same: it succeeds, and only the second copy is still to be
+ * made (copies.ts). False: there is no such file, or the run is over.
+ */
+async function closeWithOneCopy(jobId: string, error: string, canceled: boolean) {
+  const kept = await db.artifact.findFirst({
+    where: { jobId, status: "VERIFIED", job: { is: { kind: "BACKUP", status: "RUNNING" } } },
+    select: { size: true, policyId: true, storage: { select: { name: true } } },
+  });
+  if (!kept) return false;
+  const now = new Date();
+  const closed = await db.job.updateMany({
+    where: { id: jobId, status: "RUNNING" },
+    data: { status: "SUCCEEDED", stage: "VERIFY", finishedAt: now, bytesDone: kept.size, bytesTotal: kept.size, error: null },
+  });
+  if (closed.count !== 1) return true;
+  await logJob(jobId, [
+    {
+      level: "WARN",
+      stage: "VERIFY",
+      message: canceled
+        ? `Cancelled. The backup is already in ${kept.storage.name} and stays; it isn't copied to the other storage.`
+        : `The backup is safe in ${kept.storage.name}, but not in the other storage: ${error} It is copied there later.`,
+    },
+  ]);
+  await dropUploads(jobId);
+  await db.backupPolicy.update({ where: { id: kept.policyId }, data: { lastRunAt: now } }).catch(() => undefined);
+  await notifyRun(jobId, "BACKUP_SUCCEEDED");
+  return true;
+}
+
+async function notifyCopyFailed(jobId: string) {
+  const job = await db.job.findUnique({
+    where: { id: jobId },
+    select: { attempt: true, error: true, finishedAt: true, storageIds: true, policy: { select: { name: true } }, server: { select: { name: true } } },
+  });
+  const target = await db.storageConnection.findUnique({ where: { id: storageIdsOf(job?.storageIds)[0] ?? "" }, select: { name: true } });
+  if (!job || !target) return;
+  await notify("COPY_FAILED", {
+    jobId,
+    policyName: job.policy.name,
+    serverName: job.server.name,
+    storageName: target.name,
+    attempts: job.attempt,
+    error: job.error ?? "",
+    at: (job.finishedAt ?? new Date()).toISOString(),
+  });
+}
+
+const storageIdsOf = (value: unknown): string[] => (Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []);
 
 /**
  * Queues the email about a finished restore: it always says how it ended,
@@ -281,7 +337,7 @@ async function notifyRun(jobId: string, kind: "BACKUP_FAILED" | "BACKUP_SUCCEEDE
       finishedAt: true,
       policy: { select: { id: true, name: true } },
       server: { select: { name: true } },
-      artifact: { select: { size: true } },
+      artifacts: { orderBy: { status: "asc" }, take: 1, select: { size: true } },
     },
   });
   if (!job) return;
@@ -301,7 +357,7 @@ async function notifyRun(jobId: string, kind: "BACKUP_FAILED" | "BACKUP_SUCCEEDE
       jobId,
       policyName: job.policy.name,
       serverName: job.server.name,
-      size: Number(job.artifact?.size ?? 0),
+      size: Number(job.artifacts[0]?.size ?? 0),
       durationMs: job.claimedAt && job.finishedAt ? job.finishedAt.getTime() - job.claimedAt.getTime() : null,
       at,
     });
@@ -313,12 +369,19 @@ async function notifyRun(jobId: string, kind: "BACKUP_FAILED" | "BACKUP_SUCCEEDE
  * parts of an unfinished upload, or a finished file that was never verified.
  * A file that can't be removed stays on record as MISSING, and is looked up later.
  */
-async function dropUpload(jobId: string) {
-  const artifact = await db.artifact.findUnique({
-    where: { jobId },
-    select: { id: true, status: true, uploadId: true, objectKey: true, versionId: true, storage: true },
+async function dropUploads(jobId: string) {
+  const job = await db.job.findUnique({ where: { id: jobId }, select: { kind: true, storageIds: true, sourceArtifact: { select: { jobId: true } } } });
+  if (!job || job.kind === "RESTORE") return;
+  // A copy's file belongs to the run that made the backup.
+  const where = job.kind === "COPY" ? { jobId: job.sourceArtifact?.jobId ?? "", storageId: { in: storageIdsOf(job.storageIds) } } : { jobId };
+  const unfinished = await db.artifact.findMany({
+    where: { ...where, status: "UPLOADING" },
+    select: { id: true, uploadId: true, objectKey: true, versionId: true, storage: true },
   });
-  if (!artifact || artifact.status !== "UPLOADING") return;
+  for (const artifact of unfinished) await dropUpload(artifact);
+}
+
+async function dropUpload(artifact: StoredFile & { id: string; storage: StorageConnection }) {
   const files = filesFor(artifact.storage);
   try {
     if (artifact.uploadId) await files.abort(artifact);
@@ -357,13 +420,26 @@ export async function backupSpecFor(jobId: string): Promise<BackupJobSpec> {
           compressionLevel: true,
           encrypt: true,
           passphraseEnc: true,
+          storage: { select: { id: true, name: true, status: true } },
+          secondStorage: { select: { id: true, name: true, status: true } },
         },
       },
+      server: { select: { agentVersion: true } },
     },
   });
   const p = job.policy;
+  let storages = [p.storage];
+  if (p.secondStorage && versionAtLeast(job.server.agentVersion, COPY_MIN_AGENT)) {
+    storages.push(p.secondStorage);
+    // One that's failing goes last, so the backup is safe in the other sooner.
+    if (p.storage.status === "FAILED" && p.secondStorage.status !== "FAILED") storages = storages.reverse();
+  } else if (p.secondStorage) {
+    await logJob(jobId, [
+      { level: "WARN", message: `This server's agent uploads to one storage only; ${COPY_MIN_AGENT} or newer is needed for two. The copy in ${p.secondStorage.name} is made once the agent has updated.` },
+    ]);
+  }
   if (p.encrypt && !p.passphraseEnc) throw new Error("The policy encrypts, but it has no passphrase.");
-  await db.job.update({ where: { id: jobId }, data: { source: sourceOf(p), encrypt: p.encrypt } });
+  await db.job.update({ where: { id: jobId }, data: { source: sourceOf(p), encrypt: p.encrypt, storageIds: storages.map((storage) => storage.id) } });
   const database = () => ({
     host: p.dbHost ?? "127.0.0.1",
     user: p.dbUser ?? "",
@@ -387,6 +463,7 @@ export async function backupSpecFor(jobId: string): Promise<BackupJobSpec> {
             },
     compressionLevel: p.compressionLevel,
     encryption: p.encrypt && p.passphraseEnc ? { passphrase: openSecret(p.passphraseEnc) } : null,
+    storages: storages.map(({ id, name }) => ({ id, name })),
   };
 }
 
@@ -399,12 +476,14 @@ type RunningJob = {
   serverId: string;
   source: Prisma.JsonValue;
   encrypt: boolean | null;
+  storageIds: Prisma.JsonValue;
+  sourceArtifact: Artifact | null;
 };
 
 async function runningJobOf(serverId: string, jobId: string): Promise<RunningJob | JobFailure> {
   const job = await db.job.findFirst({
     where: { id: jobId, serverId },
-    select: { id: true, kind: true, status: true, cancelRequested: true, policyId: true, serverId: true, source: true, encrypt: true },
+    select: { id: true, kind: true, status: true, cancelRequested: true, policyId: true, serverId: true, source: true, encrypt: true, storageIds: true, sourceArtifact: true },
   });
   if (!job) return refuse(404, "jobNotFound", "No such job for this server.");
   return job;
@@ -453,9 +532,23 @@ function slug(name: string, id: string) {
   return value || id.slice(-10);
 }
 
+/**
+ * The file an upload call is about: which storage it goes to, and the run
+ * whose backup it is (for a copy, the one that made the original). Null: not
+ * a storage of this job.
+ */
+async function uploadTarget(job: RunningJob, storageId: unknown) {
+  let ids = storageIdsOf(job.storageIds);
+  // A run that started before 0.3.0.
+  if (ids.length === 0) ids = [(await db.backupPolicy.findUniqueOrThrow({ where: { id: job.policyId }, select: { storageId: true } })).storageId];
+  const id = storageId === undefined ? ids[0] : ids.find((known) => known === storageId);
+  const madeBy = job.kind === "COPY" ? job.sourceArtifact?.jobId : job.id;
+  return id && madeBy ? { storageId: id, madeBy } : null;
+}
+
 /** <prefix><server>/<policy>/20261209T020000Z-<job>.sql.gz.enc */
-function objectKeyFor(prefix: string, server: { id: string; name: string }, policy: { id: string; name: string }, jobId: string, format: string) {
-  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+function objectKeyFor(prefix: string, server: { id: string; name: string }, policy: { id: string; name: string }, jobId: string, format: string, madeAt: Date) {
+  const stamp = madeAt.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   return `${prefix}${slug(server.name, server.id)}/${slug(policy.name, policy.id)}/${stamp}-${jobId.slice(-8)}.${format}`;
 }
 
@@ -487,7 +580,11 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
   const job = await runningJobOf(serverId, jobId);
   if ("ok" in job) return job;
   if (job.status !== "RUNNING") return refuse(409, "jobNotRunning", "This job is no longer running.");
-  if (job.kind !== "BACKUP") return refuse(409, "notBackup", "Only a backup uploads a file.");
+  if (job.kind === "RESTORE") return refuse(409, "notBackup", "Only a backup uploads a file.");
+  const original = job.kind === "COPY" ? job.sourceArtifact : null;
+  if (job.kind === "COPY" && original?.status !== "VERIFIED") return refuse(409, "backupUnavailable", "The backup to copy is no longer available.");
+  const target = await uploadTarget(job, body?.storageId);
+  if (!target) return refuse(400, "storageInvalid", "This job doesn't upload to that storage.");
 
   const policy = await db.backupPolicy.findUniqueOrThrow({
     where: { id: job.policyId },
@@ -496,19 +593,29 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
       name: true,
       sourceType: true,
       encrypt: true,
-      storage: true,
       server: { select: { id: true, name: true } },
     },
   });
   // As it was when the run started: the policy may have been edited since.
-  const source = savedSource(job.source);
-  const invalid = checkUpload(body, { sourceType: source?.type ?? policy.sourceType, encrypt: job.encrypt ?? policy.encrypt });
+  const source = savedSource((original ?? job).source);
+  const folder = original ? original.format.startsWith("tar") : (source?.type ?? policy.sourceType) === "DIRECTORY";
+  const invalid = checkUpload(body, { sourceType: folder ? "DIRECTORY" : "MYSQL", encrypt: original?.encrypted ?? job.encrypt ?? policy.encrypt });
   if (invalid) return refuse(400, "uploadInvalid", invalid);
+  if (original && (body.sha256 !== original.sha256 || body.size !== Number(original.size))) {
+    return refuse(400, "uploadInvalid", "this isn't the backup to copy");
+  }
 
-  const storage = policy.storage;
+  const storage = await db.storageConnection.findUnique({ where: { id: target.storageId } });
+  if (!storage) return refuse(409, "storageGone", "The storage no longer exists.");
   const files = filesFor(storage);
   try {
-    let artifact = await db.artifact.findUnique({ where: { jobId } });
+    const copies = await db.artifact.findMany({ where: { jobId: target.madeBy } });
+    let artifact = copies.find((copy) => copy.storageId === storage.id) ?? null;
+    if (original && artifact?.status === "MISMATCH") {
+      // An earlier copy that arrived damaged, and was removed: this one takes its place.
+      await db.artifact.delete({ where: { id: artifact.id } });
+      artifact = null;
+    }
     if (artifact) {
       const same =
         artifact.status === "UPLOADING" &&
@@ -518,18 +625,21 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
         artifact.partSize === body.partSize;
       if (!same) return refuse(409, "uploadExists", "This job already uploaded a different file.");
     } else {
-      const objectKey = objectKeyFor(storage.prefix, policy.server, policy, jobId, body.format);
+      // Every copy carries the time of the backup itself: that decides how long it is kept.
+      const createdAt = original?.createdAt ?? copies[0]?.createdAt ?? new Date();
+      const objectKey = objectKeyFor(storage.prefix, policy.server, policy, target.madeBy, body.format, createdAt);
       const created = await files.begin({
         objectKey,
         size: body.size,
         sha256: body.sha256,
         format: body.format,
-        jobId,
+        jobId: target.madeBy,
         policyId: policy.id,
       });
       artifact = await db.artifact.create({
         data: {
-          jobId,
+          jobId: target.madeBy,
+          createdAt,
           policyId: policy.id,
           storageId: storage.id,
           source: source ?? undefined,
@@ -603,10 +713,17 @@ async function lookAt(files: StorageFiles, file: StoredFile, expected: boolean):
 export async function completeUpload(serverId: string, jobId: string, body: CompleteRequest) {
   const job = await runningJobOf(serverId, jobId);
   if ("ok" in job) return job;
-  if (job.kind !== "BACKUP") return refuse(409, "notBackup", "Only a backup uploads a file.");
-  const artifact = await db.artifact.findUnique({ where: { jobId }, include: { storage: true } });
+  if (job.kind === "RESTORE") return refuse(409, "notBackup", "Only a backup uploads a file.");
+  const target = await uploadTarget(job, body?.storageId);
+  if (!target) return refuse(400, "storageInvalid", "This job doesn't upload to that storage.");
+  const artifact = await db.artifact.findUnique({
+    where: { jobId_storageId: { jobId: target.madeBy, storageId: target.storageId } },
+    include: { storage: true },
+  });
+  /** Another storage follows, so this upload doesn't end the run, good or bad. */
+  const more = body?.more === true && job.kind === "BACKUP";
   const already = { ok: true as const, status: "VERIFIED" as const, checks: ["Checked before."] };
-  if (job.status === "SUCCEEDED" && artifact?.status === "VERIFIED") return already;
+  if ((job.status === "SUCCEEDED" || (more && job.status === "RUNNING")) && artifact?.status === "VERIFIED") return already;
   if (job.status !== "RUNNING") return refuse(409, "jobNotRunning", "This job is no longer running.");
   if (!artifact || artifact.status !== "UPLOADING") {
     return refuse(409, "noUpload", "There is no upload in progress for this job.");
@@ -625,10 +742,14 @@ export async function completeUpload(serverId: string, jobId: string, body: Comp
   }
 
   await db.job.update({ where: { id: jobId }, data: { stage: "VERIFY", heartbeatAt: new Date() } });
-  /** Storage can't say whether the file is good: the run fails, the file stays on record. */
+  const giveUp = async (outcome: { error: string; stage: Stage }) => {
+    if (more) await logJob(jobId, [{ level: "ERROR", stage: outcome.stage, message: `${artifact.storage.name}: ${outcome.error}` }]);
+    else await finishFailed(jobId, outcome);
+  };
+  /** Storage can't say whether the file is good: the upload fails, the file stays on record. */
   const unchecked = async (error: unknown) => {
     await keepUnchecked(artifact.id);
-    await finishFailed(jobId, {
+    await giveUp({
       error: `Could not check the upload: ${messageOf(error)}. The file is kept, and looked up again later.`,
       stage: "VERIFY",
     });
@@ -648,7 +769,7 @@ export async function completeUpload(serverId: string, jobId: string, body: Comp
           return await unchecked(error);
         }
         if (!seen) {
-          await finishFailed(jobId, { error: `Storage could not finish the upload: ${messageOf(error)}`, stage: "VERIFY" });
+          await giveUp({ error: `Storage could not finish the upload: ${messageOf(error)}`, stage: "VERIFY" });
           return refuse(502, "completeFailed", "Storage could not finish the upload.");
         }
         versionId = seen.versionId;
@@ -695,21 +816,23 @@ export async function completeUpload(serverId: string, jobId: string, body: Comp
         data: { status: "MISMATCH", uploadId: null, versionId, etag: etag || null, deletedAt: now },
       });
       await logJob(jobId, problems.map((message) => ({ level: "ERROR" as const, stage: "VERIFY" as const, message })));
-      await finishFailed(jobId, { error: `Verification failed. ${problems.join(" ")}`, stage: "VERIFY" });
+      await giveUp({ error: `Verification failed. ${problems.join(" ")}`, stage: "VERIFY" });
       return refuse(409, "verifyFailed", problems.join(" "));
     }
 
     const won = await db.$transaction(async (tx) => {
       const closed = await tx.job.updateMany({
         where: { id: jobId, status: "RUNNING" },
-        data: { status: "SUCCEEDED", stage: "VERIFY", finishedAt: now, bytesDone: artifact.size, heartbeatAt: now, error: null },
+        data: more
+          ? { heartbeatAt: now }
+          : { status: "SUCCEEDED", stage: "VERIFY", finishedAt: now, bytesDone: artifact.size, heartbeatAt: now, error: null },
       });
       if (closed.count !== 1) return false;
       await tx.artifact.update({
         where: { id: artifact.id },
         data: { status: "VERIFIED", uploadId: null, versionId, etag: etag || null, verifiedAt: now, checkedAt: now },
       });
-      await tx.backupPolicy.update({ where: { id: job.policyId }, data: { lastRunAt: now } });
+      if (!more && job.kind === "BACKUP") await tx.backupPolicy.update({ where: { id: job.policyId }, data: { lastRunAt: now } });
       return true;
     });
     if (!won) {
@@ -719,9 +842,13 @@ export async function completeUpload(serverId: string, jobId: string, body: Comp
     }
     await logJob(jobId, [
       ...checks.map((message) => ({ level: "INFO" as const, stage: "VERIFY" as const, message })),
-      { level: "INFO", stage: "VERIFY", message: "Verified. This backup is a restore point." },
+      { level: "INFO", stage: "VERIFY", message: `Verified in ${artifact.storage.name}. This backup is a restore point.` },
     ]);
-    await notifyRun(jobId, "BACKUP_SUCCEEDED");
+    if (!more) {
+      // What an upload to the other storage left behind, if that one failed.
+      await dropUploads(jobId);
+      if (job.kind === "BACKUP") await notifyRun(jobId, "BACKUP_SUCCEEDED");
+    }
     return { ok: true as const, status: "VERIFIED" as const, checks };
   } catch (error) {
     return await unchecked(error);
@@ -785,20 +912,24 @@ const jobListSelect = {
   restoreMode: true,
   policy: { select: { id: true, name: true, sourceType: true, encrypt: true } },
   server: { select: { id: true, name: true } },
-  artifact: { select: { size: true, status: true, encrypted: true } },
+  artifacts: { orderBy: { createdAt: "asc" }, select: { size: true, status: true, encrypted: true } },
 } as const;
 
 type RawJob = Prisma.JobGetPayload<{ select: typeof jobListSelect }>;
 
 /** BigInts become numbers before anything reaches a screen. */
-function publicJob(row: RawJob) {
+function publicJob({ artifacts, ...row }: RawJob) {
+  const artifact = bestOf(artifacts);
   return {
     ...row,
     bytesDone: Number(row.bytesDone),
     bytesTotal: row.bytesTotal === null ? null : Number(row.bytesTotal),
-    artifact: row.artifact ? { ...row.artifact, size: Number(row.artifact.size) } : null,
+    artifact: artifact ? { ...artifact, size: Number(artifact.size) } : null,
   };
 }
+
+/** The copy that stands for the backup: a verified one, if there is any. */
+const bestOf = <T extends { status: string }>(copies: T[]): T | undefined => copies.find((copy) => copy.status === "VERIFIED") ?? copies[0];
 
 export type JobRow = ReturnType<typeof publicJob>;
 
@@ -870,7 +1001,9 @@ export async function getJob(id: string) {
       safetyCopy: true,
       result: true,
       sourceArtifact: { select: { id: true, createdAt: true, size: true, encrypted: true, format: true, status: true } },
-      artifact: {
+      storageIds: true,
+      artifacts: {
+        orderBy: { createdAt: "asc" },
         select: {
           id: true,
           objectKey: true,
@@ -897,11 +1030,19 @@ export async function getJob(id: string) {
     take: 1000,
     select: { id: true, at: true, level: true, stage: true, message: true },
   });
+  const copyTo =
+    row.kind === "COPY"
+      ? await db.storageConnection.findUnique({ where: { id: storageIdsOf(row.storageIds)[0] ?? "" }, select: { name: true } })
+      : null;
+  const artifacts = row.artifacts.map((copy) => ({ ...copy, size: Number(copy.size) }));
   return {
     ...row,
     bytesDone: Number(row.bytesDone),
     bytesTotal: row.bytesTotal === null ? null : Number(row.bytesTotal),
-    artifact: row.artifact ? { ...row.artifact, size: Number(row.artifact.size) } : null,
+    artifacts,
+    artifact: bestOf(artifacts) ?? null,
+    /** COPY: the name of the storage it copies to. */
+    copyTo: copyTo?.name ?? null,
     sourceArtifact: row.sourceArtifact ? { ...row.sourceArtifact, size: Number(row.sourceArtifact.size) } : null,
     result: restoreResult(row.result),
     events: events.map((event) => ({ ...event, id: event.id.toString() })),
