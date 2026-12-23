@@ -36,6 +36,7 @@ export type NotificationData = {
     durationMs: number | null;
     at: string;
   };
+  BACKUP_OVERDUE: { policyId: string; policyName: string; serverName: string; lastBackupAt: string | null };
   RESTORE_FAILED: RestoreData;
   RESTORE_SUCCEEDED: RestoreData;
   AGENT_OFFLINE: { serverId: string; serverName: string; lastSeenAt: string | null };
@@ -51,6 +52,8 @@ export type NotificationData = {
     policies?: string[];
     at: string;
   };
+  WORKER_DOWN: { lastSeenAt: string | null };
+  WORKER_UP: { at: string };
 };
 
 type RestoreData = {
@@ -137,6 +140,29 @@ function content<K extends NotificationKind>(t: Dict, kind: K, raw: Notification
         link: `${base}/servers/${d.serverId}`,
       };
     }
+    case "BACKUP_OVERDUE": {
+      const d = raw as NotificationData["BACKUP_OVERDUE"];
+      const vars = { policy: d.policyName, server: d.serverName, time: at(d.lastBackupAt) };
+      return {
+        subject: fmt(t.emails.overdueSubject, vars),
+        lines: [fmt(d.lastBackupAt ? t.emails.overdueBody : t.emails.overdueNeverBody, vars), t.emails.overdueCheck],
+        link: `${base}/backups/${d.policyId}`,
+      };
+    }
+    case "WORKER_DOWN": {
+      const d = raw as NotificationData["WORKER_DOWN"];
+      return {
+        subject: t.emails.workerDownSubject,
+        lines: [
+          ...(d.lastSeenAt ? [fmt(t.emails.workerDownBody, { time: at(d.lastSeenAt) })] : []),
+          t.emails.workerDownEffect,
+          t.emails.workerDownFix,
+        ],
+        link: base,
+      };
+    }
+    case "WORKER_UP":
+      return { subject: t.emails.workerUpSubject, lines: [t.emails.workerUpBody], link: base };
     default: {
       const d = raw as NotificationData["STORAGE_ERROR"];
       const vars = { storage: d.storageName, bucket: d.bucket, time: at(d.at), n: d.count ?? 0 };

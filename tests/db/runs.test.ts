@@ -37,6 +37,12 @@ const load = async () => ({
   ...(await import("../../lib/server/users")),
   ...(await import("../../lib/server/drive")),
   ...(await import("../../lib/server/file-links")),
+  ...(await import("../../lib/server/overdue")),
+  ...(await import("../../lib/server/overview")),
+  ...(await import("../../lib/server/worker-watch")),
+  ...(await import("../../lib/server/history")),
+  ...(await import("../../lib/server/settings")),
+  ...(await import("../../lib/server/notifications")),
   uploadResumable: (await import("../../agent/src/upload")).uploadResumable,
 });
 type App = Awaited<ReturnType<typeof load>>;
@@ -477,4 +483,105 @@ test("Google Drive: a full Drive says so", { skip, timeout: 60_000 }, async () =
   await assert.rejects(run.send(), /Google Drive is full/);
   google.full = false;
   await app.finishFailed(run.jobId, { error: "full", retryable: false });
+});
+
+// ─── 0.1.1 ───────────────────────────────────────────────────────────────────
+
+const HOUR = 60 * 60_000;
+const DAY = 24 * HOUR;
+const alertsOf = (kind: Prisma.NotificationWhereInput["kind"]) => app.db.notification.findMany({ where: { kind }, orderBy: { id: "asc" } });
+/** Alerts are only queued when someone receives them. */
+const withRecipient = () =>
+  app.saveNotificationSettings({ to: ["owner@example.com"], onFailure: true, onSuccess: false, onOffline: true, onStorage: true, locale: "en" });
+
+test("an overdue policy is reported once, and again after a new backup", { skip }, async () => {
+  await withRecipient();
+  await app.db.backupPolicy.updateMany({ data: { paused: true } });
+  const { id } = await policy({ watchedSince: new Date(Date.now() - 10 * DAY) });
+  const mine = async () => (await alertsOf("BACKUP_OVERDUE")).filter((row) => (row.data as { policyId: string }).policyId === id).length;
+
+  await app.flagOverduePolicies();
+  await app.flagOverduePolicies();
+  assert.equal(await mine(), 1);
+  assert.ok((await app.getAlerts()).some((alert) => alert.kind === "policyStale" && alert.id === id));
+
+  await backup(id);
+  await app.flagOverduePolicies();
+  assert.equal((await app.db.backupPolicy.findUniqueOrThrow({ where: { id } })).overdueNotifiedAt, null);
+  assert.equal((await app.getAlerts()).some((alert) => alert.kind === "policyStale" && alert.id === id), false);
+  await app.flagOverduePolicies(new Date(Date.now() + 5 * DAY));
+  assert.equal(await mine(), 2);
+});
+
+test("a resumed policy isn't overdue for the time it was paused", { skip }, async () => {
+  const { id } = await policy({ watchedSince: new Date(Date.now() - 90 * DAY) });
+  const overdue = async () => (await app.overduePolicies()).some((row) => row.id === id);
+  assert.equal(await overdue(), true);
+  await app.setPaused(id, true);
+  assert.equal(await overdue(), false);
+  await app.setPaused(id, false);
+  assert.equal(await overdue(), false);
+});
+
+test("the web app reports a stopped worker once, and that it's back", { skip }, async () => {
+  await withRecipient();
+  await policy();
+  await app.db.notification.deleteMany();
+  const now = new Date();
+  const long = new Date(now.getTime() - HOUR);
+  await app.markWorkerAlive(now);
+  assert.equal(await app.checkWorker(long, now), "up");
+
+  await app.markWorkerAlive(long);
+  assert.equal(await app.checkWorker(new Date(now.getTime() - 60_000), now), "waiting", "just started looking, e.g. after a reboot");
+  assert.deepEqual(await Promise.all([app.checkWorker(long, now), app.checkWorker(long, now)]), ["down", "down"]);
+  assert.equal(await app.checkWorker(long, now), "down");
+  const [alert, ...more] = await alertsOf("WORKER_DOWN");
+  assert.equal(more.length, 0);
+  // Handled by the web app itself (no mail server here, so it gave up).
+  assert.equal(alert.status, "FAILED");
+
+  await app.markWorkerAlive(now);
+  assert.equal(await app.checkWorker(long, now), "up");
+  assert.equal(await app.checkWorker(long, now), "up");
+  assert.equal((await alertsOf("WORKER_UP")).length, 1);
+});
+
+test("history older than a year goes, except what stored backups need", { skip }, async () => {
+  const old = new Date(Date.now() - 400 * DAY);
+  const { id } = await policy();
+  const kept = await backup(id);
+  const deleted = await backup(id);
+  const recent = await backup(id);
+  for (const { jobId } of [kept, deleted]) await app.db.job.update({ where: { id: jobId! }, data: { createdAt: old, finishedAt: old } });
+  await app.db.artifact.update({ where: { id: deleted.id }, data: { status: "DELETED", createdAt: old, deletedAt: old } });
+  const entry = (action: string, at: Date) => app.db.auditEvent.create({ data: { actorType: "SYSTEM", action, at } });
+  const [signin, edit, fresh] = [await entry("auth.signin", old), await entry("policy.update", old), await entry("auth.signin", new Date())];
+
+  await app.pruneHistory();
+  const jobs = await app.db.job.findMany({ where: { policyId: id }, select: { id: true } });
+  assert.deepEqual(new Set(jobs.map((job) => job.id)), new Set([kept.jobId, recent.jobId]));
+  assert.equal(await app.db.jobEvent.count({ where: { jobId: deleted.jobId! } }), 0);
+  assert.ok(await app.db.artifact.findUnique({ where: { id: kept.id } }));
+  const audit = await app.db.auditEvent.findMany({ where: { id: { in: [signin.id, edit.id, fresh.id] } }, select: { id: true } });
+  assert.deepEqual(new Set(audit.map((row) => row.id)), new Set([edit.id, fresh.id]));
+});
+
+test("switching encryption during a backup doesn't fail it", { skip }, async () => {
+  const { id } = await policy({ encrypt: false });
+  const queued = await app.enqueueBackup(id, { trigger: "MANUAL" });
+  assert.ok(queued.ok);
+  assert.ok(await app.claimJob(serverId));
+  await app.db.backupPolicy.update({ where: { id }, data: { encrypt: true, passphraseEnc: app.sealSecret("p") } });
+  const send = (format: "sql.gz" | "sql.gz.enc") =>
+    app.startUpload(serverId, queued.jobId, {
+      size: 3,
+      sha256: "a".repeat(64),
+      partSize: 5 * 1024 * 1024,
+      partMd5s: [createHash("md5").update("abc").digest("base64")],
+      format,
+      encrypted: format.endsWith(".enc"),
+    });
+  assert.equal((await send("sql.gz.enc")).ok, false, "not what the run was started with");
+  assert.ok((await send("sql.gz")).ok);
 });

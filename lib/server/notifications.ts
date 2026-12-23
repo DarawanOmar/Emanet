@@ -37,11 +37,14 @@ const EMAIL = /^[^\s@,;<>"]+@[^\s@,;<>".]+(\.[^\s@,;<>".]+)+$/;
 const SWITCH: Record<NotificationKind, "onFailure" | "onSuccess" | "onOffline" | "onStorage" | null> = {
   BACKUP_FAILED: "onFailure",
   BACKUP_SUCCEEDED: "onSuccess",
+  BACKUP_OVERDUE: "onFailure",
   RESTORE_FAILED: null,
   RESTORE_SUCCEEDED: null,
   AGENT_OFFLINE: "onOffline",
   AGENT_ONLINE: "onOffline",
   STORAGE_ERROR: "onStorage",
+  WORKER_DOWN: "onOffline",
+  WORKER_UP: "onOffline",
 };
 
 /** The kind's switch is on (by email and push alike). */
@@ -231,6 +234,7 @@ const reason = (error: unknown) => (error instanceof Error ? error.message : Str
 /** Same tag replaces the earlier notification: "back online" takes the place of "offline". */
 function pushTag(kind: NotificationKind, data: unknown, id: bigint) {
   if (kind === "AGENT_OFFLINE" || kind === "AGENT_ONLINE") return `agent-${(data as { serverId: string }).serverId}`;
+  if (kind === "WORKER_DOWN" || kind === "WORKER_UP") return "worker";
   return `alert-${id}`;
 }
 

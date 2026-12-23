@@ -170,6 +170,13 @@ cd /srv/emanet
 Copy both files off the server. To move to a new server, follow steps 1 to 3 there with
 the saved `.env`, load the database with `mysql -u emanet -p emanet < emanet.sql`, then go on from step 4.
 
+## Watch Emanet itself
+
+If the worker stops, the web app tells you. If the whole server goes down, it can't: have an uptime
+monitor on another machine (UptimeRobot, Uptime Kuma, Healthchecks) open
+`https://backup.example.com/api/health` every few minutes. It answers 200 when the app, the database
+and the worker are fine, and 503 or nothing when they aren't.
+
 ## Settings
 
 In `.env`, for both Docker and PM2:
@@ -197,6 +204,8 @@ Remove the `DEV_S3_*` lines.
 5. **Backups**: create a policy, and save its passphrase.
 
 Agents update themselves when idle after each app update.
+
+Runs, their logs and the audit log are kept for a year. A run whose backup is still stored is kept as long as the backup.
 
 ## Tests
 

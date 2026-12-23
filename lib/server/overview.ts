@@ -1,5 +1,5 @@
-import { nextRuns } from "@/lib/schedule";
 import { db } from "@/lib/server/db";
+import { overduePolicies } from "@/lib/server/overdue";
 import { getWorkerSeenAt } from "@/lib/server/settings";
 
 /** An agent counts as online if it checked in within this window (it does every 30 s). */
@@ -51,19 +51,8 @@ export type Alert =
   | { kind: "missing"; id: string; name: string; count: number }
   | { kind: "policyStale"; id: string; name: string; since: Date | null };
 
-/**
- * How long a policy may go without a new verified backup: two of its
- * intervals plus an hour, so one failed run is a "failed" alert and only a
- * second missed one makes it stale.
- */
-function staleAfter(cron: string, timezone: string, now: Date) {
-  const [a, b] = nextRuns(cron, timezone, 2, now);
-  if (!a || !b) return null;
-  return 2 * (b.getTime() - a.getTime()) + 60 * 60_000;
-}
-
 export async function getAlerts(now = new Date()): Promise<Alert[]> {
-  const [workerSeenAt, storages, servers, policies, missing] = await Promise.all([
+  const [workerSeenAt, storages, servers, policies, missing, overdue] = await Promise.all([
     getWorkerSeenAt(),
     db.storageConnection.findMany({ where: { status: "FAILED" }, select: { id: true, name: true, lastError: true } }),
     db.server.findMany({
@@ -80,26 +69,18 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
         id: true,
         name: true,
         paused: true,
-        cron: true,
-        timezone: true,
-        createdAt: true,
         jobs: {
           where: { kind: "BACKUP", status: { in: ["SUCCEEDED", "FAILED"] } },
           orderBy: { finishedAt: "desc" },
           take: 1,
           select: { id: true, status: true, error: true },
         },
-        artifacts: {
-          where: { status: "VERIFIED" },
-          orderBy: { createdAt: "desc" },
-          take: 1,
-          select: { createdAt: true },
-        },
         _count: { select: { jobs: { where: { status: { in: ["QUEUED", "RUNNING"] } } } } },
       },
       orderBy: { name: "asc" },
     }),
     db.artifact.groupBy({ by: ["policyId"], where: { status: "MISSING" }, _count: { _all: true } }),
+    overduePolicies(now),
   ]);
 
   const alerts: Alert[] = [];
@@ -121,15 +102,7 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
   for (const m of missing) {
     alerts.push({ kind: "missing", id: m.policyId, name: names.get(m.policyId) ?? "", count: m._count._all });
   }
-  const failing = new Set(alerts.filter((a) => a.kind === "policyFailed").map((a) => (a as { id: string }).id));
-  for (const p of active) {
-    if (failing.has(p.id)) continue;
-    const limit = staleAfter(p.cron, p.timezone, now);
-    const since = p.artifacts[0]?.createdAt ?? null;
-    if (limit !== null && now.getTime() - (since ?? p.createdAt).getTime() > limit) {
-      alerts.push({ kind: "policyStale", id: p.id, name: p.name, since });
-    }
-  }
+  for (const p of overdue) alerts.push({ kind: "policyStale", id: p.id, name: p.name, since: p.lastBackupAt });
   return alerts;
 }
 

@@ -3,7 +3,9 @@ import { nextRuns } from "@/lib/schedule";
 import { flagOfflineAgents } from "@/lib/server/agent";
 import { db } from "@/lib/server/db";
 import { enqueueBackup, finishFailed, logJob } from "@/lib/server/jobs";
+import { pruneHistory } from "@/lib/server/history";
 import { pruneNotifications, sendPendingNotifications } from "@/lib/server/notifications";
+import { flagOverduePolicies } from "@/lib/server/overdue";
 import { ONLINE_WINDOW_MS } from "@/lib/server/overview";
 import { autoCleanAll } from "@/lib/server/retention";
 import { markWorkerAlive } from "@/lib/server/settings";
@@ -113,6 +115,13 @@ function due(key: string, everyMs: number, now: Date) {
   return true;
 }
 
+const ALIVE_EVERY_MS = 15_000;
+let aliveAt = 0;
+async function stampAlive(now: Date) {
+  aliveAt = Date.now();
+  await markWorkerAlive(now);
+}
+
 /**
  * One step of the tick. A step that throws (a bucket that hangs up, a mail
  * server that's down) is logged and the others still run.
@@ -123,14 +132,18 @@ async function step<T>(name: string, run: () => Promise<T>): Promise<T | null> {
   } catch (error) {
     console.error(`${new Date().toISOString()} [worker] ${name} failed`, error);
     return null;
+  } finally {
+    // A tick with a lot to delete or check can take minutes: it's alive all the same.
+    if (Date.now() - aliveAt > ALIVE_EVERY_MS) await stampAlive(new Date()).catch(() => undefined);
   }
 }
 
 export async function tick(now = new Date()): Promise<TickReport> {
-  await step("heartbeat", () => markWorkerAlive(now));
+  await step("heartbeat", () => stampAlive(now));
   const runs = await step("schedule", () => queueDueRuns(now));
   const abandoned = await step("timeouts", () => failAbandonedRuns(now));
   const offline = await step("offline agents", () => flagOfflineAgents(now));
+  const overdue = await step("overdue backups", () => flagOverduePolicies(now));
   const checks = await step("backup checks", () => recheckDueBackups(now));
   const tests = await step("storage tests", () => testDueStorage(now));
   const cleaned = due("auto-clean", AUTO_CLEAN_EVERY_MS, now) ? await step("auto-clean", () => autoCleanAll(now)) : 0;
@@ -139,6 +152,7 @@ export async function tick(now = new Date()): Promise<TickReport> {
       await dropOldEnrollments(now);
       await pruneNotifications(now);
     });
+    await step("history", () => pruneHistory(now));
   }
   // Last, and as of now (not the tick's start), so alerts raised by the steps above go out in this same tick.
   const mail = await step("email", () => sendPendingNotifications(new Date()));
@@ -146,6 +160,7 @@ export async function tick(now = new Date()): Promise<TickReport> {
     ...runs,
     ...abandoned,
     offline: offline ?? 0,
+    overdue: overdue ?? 0,
     checked: checks?.checked ?? 0,
     missing: checks?.missing ?? 0,
     "storage failing": tests?.failed ?? 0,

@@ -174,6 +174,9 @@ async function targetsExist(serverId: string, storageId: string): Promise<Invali
   return null;
 }
 
+/** A new schedule, or one that was paused, isn't late for runs it never had. */
+const watchFromNow = () => ({ watchedSince: new Date(), overdueNotifiedAt: null });
+
 const nextRunOf = (cron: string, timezone: string) => nextRuns(cron, timezone, 1)[0] ?? null;
 
 /** Returns the new passphrase (once, never again) when the policy encrypts. */
@@ -200,7 +203,7 @@ export async function createPolicy(data: Checked) {
 export async function updatePolicy(id: string, data: Checked) {
   const current = await db.backupPolicy.findUnique({
     where: { id },
-    select: { paused: true, passphraseEnc: true },
+    select: { paused: true, passphraseEnc: true, cron: true, timezone: true },
   });
   if (!current) return { ok: false as const, error: "notFound" as const };
   const missing = await targetsExist(data.serverId, data.storageId);
@@ -214,6 +217,7 @@ export async function updatePolicy(id: string, data: Checked) {
       ...(!isDatabase(data.sourceType) ? { dbPasswordEnc: null } : {}),
       ...(passphrase ? { passphraseEnc: sealSecret(passphrase) } : {}),
       nextRunAt: current.paused ? null : nextRunOf(data.cron, data.timezone),
+      ...(data.cron !== current.cron || data.timezone !== current.timezone ? watchFromNow() : {}),
     },
     select: { id: true, name: true },
   });
@@ -282,7 +286,7 @@ export async function setPaused(id: string, paused: boolean) {
   if (!policy) return null;
   await db.backupPolicy.update({
     where: { id },
-    data: { paused, nextRunAt: paused ? null : nextRunOf(policy.cron, policy.timezone) },
+    data: { paused, nextRunAt: paused ? null : nextRunOf(policy.cron, policy.timezone), ...(paused ? {} : watchFromNow()) },
   });
   return policy.name;
 }

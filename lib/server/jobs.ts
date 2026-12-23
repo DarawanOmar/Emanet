@@ -348,7 +348,7 @@ export async function backupSpecFor(jobId: string): Promise<BackupJobSpec> {
   });
   const p = job.policy;
   if (p.encrypt && !p.passphraseEnc) throw new Error("The policy encrypts, but it has no passphrase.");
-  await db.job.update({ where: { id: jobId }, data: { source: sourceOf(p) } });
+  await db.job.update({ where: { id: jobId }, data: { source: sourceOf(p), encrypt: p.encrypt } });
   const database = () => ({
     host: p.dbHost ?? "127.0.0.1",
     user: p.dbUser ?? "",
@@ -383,12 +383,13 @@ type RunningJob = {
   policyId: string;
   serverId: string;
   source: Prisma.JsonValue;
+  encrypt: boolean | null;
 };
 
 async function runningJobOf(serverId: string, jobId: string): Promise<RunningJob | JobFailure> {
   const job = await db.job.findFirst({
     where: { id: jobId, serverId },
-    select: { id: true, kind: true, status: true, cancelRequested: true, policyId: true, serverId: true, source: true },
+    select: { id: true, kind: true, status: true, cancelRequested: true, policyId: true, serverId: true, source: true, encrypt: true },
   });
   if (!job) return refuse(404, "jobNotFound", "No such job for this server.");
   return job;
@@ -486,7 +487,7 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
   });
   // As it was when the run started: the policy may have been edited since.
   const source = savedSource(job.source);
-  const invalid = checkUpload(body, { sourceType: source?.type ?? policy.sourceType, encrypt: policy.encrypt });
+  const invalid = checkUpload(body, { sourceType: source?.type ?? policy.sourceType, encrypt: job.encrypt ?? policy.encrypt });
   if (invalid) return refuse(400, "uploadInvalid", invalid);
 
   const storage = policy.storage;

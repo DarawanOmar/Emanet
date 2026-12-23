@@ -98,6 +98,8 @@ enum NotificationKind {
   /// A backup failed and no retry is coming.
   BACKUP_FAILED
   BACKUP_SUCCEEDED
+  /// No new verified backup for two scheduled runs in a row.
+  BACKUP_OVERDUE
   RESTORE_FAILED
   RESTORE_SUCCEEDED
   AGENT_OFFLINE
@@ -105,6 +107,9 @@ enum NotificationKind {
   AGENT_ONLINE
   /// A storage check failed, a backup went missing, or a delete was refused.
   STORAGE_ERROR
+  /// The worker stopped (sent by the web app), and runs again.
+  WORKER_DOWN
+  WORKER_UP
 }
 
 enum NotificationStatus {
@@ -310,6 +315,10 @@ model BackupPolicy {
   paused           Boolean           @default(false)
   nextRunAt        DateTime?
   lastRunAt        DateTime?
+  /// "Overdue" counts from here at the earliest: when it was made, resumed or rescheduled.
+  watchedSince     DateTime          @default(now())
+  /// When the "backup overdue" alert went out; cleared by the next backup.
+  overdueNotifiedAt DateTime?
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
 
@@ -350,6 +359,8 @@ model Job {
 
   /// BACKUP: what it backs up, written down when it starts (lib/server/source.ts).
   source           Json?
+  /// BACKUP: whether it encrypts, written down with the source. Empty on runs from before 0.1.1.
+  encrypt          Boolean?
 
   attempt          Int          @default(1)
   maxAttempts      Int          @default(3)
@@ -434,7 +445,7 @@ model Artifact {
 }
 
 /// Who did what: sign-ins, changes to servers, storage and policies, restores,
-/// deletions. Rows are only ever added.
+/// deletions. Rows are never changed, and kept for a year (lib/server/history.ts).
 model AuditEvent {
   id         BigInt    @id @default(autoincrement())
   at         DateTime  @default(now())
