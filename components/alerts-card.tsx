@@ -18,6 +18,9 @@ type Values = {
   onSuccess: boolean;
   onOffline: boolean;
   onStorage: boolean;
+  onSize: boolean;
+  onDisk: boolean;
+  weekly: boolean;
   locale: Locale;
 };
 
@@ -70,7 +73,7 @@ export function AlertsCard({
   };
 
   return (
-    // A container: the switches go two by two once the card is wide enough.
+    // A container: the switches go two or three to a row as the card gets wider.
     <Card className={cx("@container flex flex-col", className)}>
       <CardHeader
         icon={BellRing}
@@ -115,7 +118,7 @@ export function AlertsCard({
             onChange={(value) => set("locale", value)}
           />
         </div>
-        <div className="grid grid-cols-1 gap-3 @xl:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 @xl:grid-cols-2 @5xl:grid-cols-3">
           <SwitchRow
             label={t.settings.onFailure}
             hint={t.settings.onFailureHint}
@@ -135,11 +138,32 @@ export function AlertsCard({
             onChange={(v) => set("onStorage", v)}
           />
           <SwitchRow
-            label={t.settings.onSuccess}
-            hint={t.settings.onSuccessHint}
-            checked={values.onSuccess}
-            onChange={(v) => set("onSuccess", v)}
+            label={t.settings.onSize}
+            hint={t.settings.onSizeHint}
+            checked={values.onSize}
+            onChange={(v) => set("onSize", v)}
           />
+          <SwitchRow
+            label={t.settings.onDisk}
+            hint={t.settings.onDiskHint}
+            checked={values.onDisk}
+            onChange={(v) => set("onDisk", v)}
+          />
+          <SwitchRow
+            label={t.settings.weekly}
+            hint={t.settings.weeklyHint}
+            checked={values.weekly}
+            onChange={(v) => set("weekly", v)}
+          />
+          {/* The seventh: a row of its own. */}
+          <div className="@xl:col-span-2 @5xl:col-span-3">
+            <SwitchRow
+              label={t.settings.onSuccess}
+              hint={t.settings.onSuccessHint}
+              checked={values.onSuccess}
+              onChange={(v) => set("onSuccess", v)}
+            />
+          </div>
         </div>
         {/* Pinned to the bottom when the card is stretched to its row. */}
         <div className="mt-auto flex flex-wrap gap-2 pt-2">

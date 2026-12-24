@@ -88,7 +88,7 @@ async function RestoreCenter({ searchParams }: Pick<PageProps<"/[locale]/restore
           </Panel>
         )}
 
-        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           {policies.map((policy) => {
             const Icon = policy.sourceType === "DIRECTORY" ? FolderArchive : DatabaseBackup;
             const more = policy.count - policy.artifacts.length;

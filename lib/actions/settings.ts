@@ -23,6 +23,9 @@ export type AlertsInput = {
   onSuccess: boolean;
   onOffline: boolean;
   onStorage: boolean;
+  onSize: boolean;
+  onDisk: boolean;
+  weekly: boolean;
   locale: string;
 };
 
@@ -37,6 +40,9 @@ export async function saveAlertsAction(input: AlertsInput): Promise<ActionResult
     onSuccess: input.onSuccess === true,
     onOffline: input.onOffline === true,
     onStorage: input.onStorage === true,
+    onSize: input.onSize === true,
+    onDisk: input.onDisk === true,
+    weekly: input.weekly === true,
     locale: input.locale,
   };
   await saveNotificationSettings(settings);

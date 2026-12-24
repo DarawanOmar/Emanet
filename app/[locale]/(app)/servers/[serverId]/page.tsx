@@ -10,7 +10,7 @@ import { ServerStatusPill } from "@/components/status";
 import { PageHeader, ScreenSkeleton } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
 import { formatBytes, formatDateTime, formatRelative } from "@/lib/format";
-import { fmt } from "@/lib/i18n/config";
+import { fmt, isolate } from "@/lib/i18n/config";
 import { getI18n } from "@/lib/i18n/server";
 import { db } from "@/lib/server/db";
 import { listJobs } from "@/lib/server/jobs";
@@ -97,7 +97,17 @@ async function ServerDetail({ params }: Pick<PageProps<"/[locale]/servers/[serve
                 { label: t.servers.address, value: server.ipAddress ? <bdi className="code">{server.ipAddress}</bdi> : none },
                 {
                   label: t.servers.diskFree,
-                  value: server.diskFreeBytes !== null ? <span className="num">{formatBytes(Number(server.diskFreeBytes))}</span> : none,
+                  value:
+                    server.diskFreeBytes === null ? (
+                      none
+                    ) : server.diskTotalBytes ? (
+                      fmt(
+                        t.servers.diskOf,
+                        isolate({ free: formatBytes(Number(server.diskFreeBytes)), total: formatBytes(Number(server.diskTotalBytes)) }),
+                      )
+                    ) : (
+                      <span className="num">{formatBytes(Number(server.diskFreeBytes))}</span>
+                    ),
                 },
                 {
                   label: t.servers.connectedSince,

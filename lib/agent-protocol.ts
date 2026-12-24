@@ -61,6 +61,8 @@ export type AgentInfo = {
   arch: string;
   agentVersion: string;
   diskFreeBytes: number | null;
+  /** Size of that disk. Agents before 0.8.0 don't send it. */
+  diskTotalBytes?: number | null;
 };
 
 export type EnrollRequest = { token: string; info: AgentInfo };

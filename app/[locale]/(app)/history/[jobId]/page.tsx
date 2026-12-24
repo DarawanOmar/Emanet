@@ -10,7 +10,7 @@ import { CancelJobButton, RunNowButton } from "@/components/job-actions";
 import { JobLog, JobProgress, StageTimeline, runDuration } from "@/components/jobs";
 import { Column, Facts, Panel, Pill } from "@/components/parts";
 import { ArtifactStatusPill, JobStatusPill } from "@/components/status";
-import { ButtonLink, PageHeader, ScreenSkeleton } from "@/components/ui";
+import { ButtonLink, PageHeader, ScreenSkeleton, cx } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
 import { formatBytes, formatDateTime, formatDuration } from "@/lib/format";
 import { fmt } from "@/lib/i18n/config";
@@ -125,107 +125,109 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
           </Panel>
         )}
 
-        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           <Panel title={t.jobs.stagesTitle}>
             <StageTimeline t={t} job={job} encrypted={job.artifact?.encrypted ?? job.policy.encrypt} />
           </Panel>
 
-          <div className="space-y-5">
-            <Panel title={t.backups.details}>
-              <Facts
-                items={[
-                  {
-                    label: t.jobs.policy,
-                    value: (
-                      <Link href={`/${locale}/backups/${job.policy.id}`} className={linkClass}>
-                        {job.policy.name}
-                      </Link>
-                    ),
-                  },
-                  {
-                    label: t.jobs.server,
-                    value: (
-                      <Link href={`/${locale}/servers/${job.server.id}`} className={linkClass}>
-                        {job.server.name}
-                      </Link>
-                    ),
-                  },
-                  ...(restore
-                    ? [
-                        {
-                          label: t.jobs.restoreFrom,
-                          value: source ? (
-                            source.status === "VERIFIED" ? (
-                              <Link href={`/${locale}/restore/${source.id}`} className={linkClass}>
-                                {formatDateTime(t, source.createdAt, timezone)}
-                              </Link>
-                            ) : (
-                              <span>
-                                {formatDateTime(t, source.createdAt, timezone)} · <ArtifactStatusPill t={t} status={source.status} />
-                              </span>
-                            )
-                          ) : (
-                            at(null)
-                          ),
-                        },
-                        {
-                          label: t.jobs.restoreTarget,
-                          value:
-                            job.restoreMode === "TEST" ? (
-                              t.jobs.restoreTargetTest
-                            ) : (
-                              <bdi className="code">{job.restoreTarget}</bdi>
-                            ),
-                        },
-                        ...(job.policy.sourceType !== "DIRECTORY"
-                          ? [
-                              {
-                                label: t.jobs.restoreAccount,
-                                value: job.restoreDbUser ? (
-                                  <bdi className="code">{job.restoreDbUser}</bdi>
-                                ) : (
-                                  <span className="text-ink-2">{t.jobs.restoreAccountPolicy}</span>
-                                ),
-                              },
-                            ]
-                          : []),
-                      ]
-                    : []),
-                  ...(copy
-                    ? [
-                        {
-                          label: t.jobs.restoreFrom,
-                          value: source ? (
+          <Panel title={t.backups.details}>
+            <Facts
+              items={[
+                {
+                  label: t.jobs.policy,
+                  value: (
+                    <Link href={`/${locale}/backups/${job.policy.id}`} className={linkClass}>
+                      {job.policy.name}
+                    </Link>
+                  ),
+                },
+                {
+                  label: t.jobs.server,
+                  value: (
+                    <Link href={`/${locale}/servers/${job.server.id}`} className={linkClass}>
+                      {job.server.name}
+                    </Link>
+                  ),
+                },
+                ...(restore
+                  ? [
+                      {
+                        label: t.jobs.restoreFrom,
+                        value: source ? (
+                          source.status === "VERIFIED" ? (
                             <Link href={`/${locale}/restore/${source.id}`} className={linkClass}>
                               {formatDateTime(t, source.createdAt, timezone)}
                             </Link>
                           ) : (
-                            at(null)
+                            <span>
+                              {formatDateTime(t, source.createdAt, timezone)} · <ArtifactStatusPill t={t} status={source.status} />
+                            </span>
+                          )
+                        ) : (
+                          at(null)
+                        ),
+                      },
+                      {
+                        label: t.jobs.restoreTarget,
+                        value:
+                          job.restoreMode === "TEST" ? (
+                            t.jobs.restoreTargetTest
+                          ) : (
+                            <bdi className="code">{job.restoreTarget}</bdi>
                           ),
-                        },
-                        { label: t.jobs.copyTo, value: job.copyTo ?? at(null) },
-                      ]
-                    : []),
-                  ...(job.scheduledFor ? [{ label: t.jobs.scheduledFor, value: at(job.scheduledFor) }] : []),
-                  { label: t.jobs.queued, value: at(job.createdAt) },
-                  { label: t.jobs.started, value: at(job.claimedAt) },
-                  {
-                    label: t.jobs.finished,
-                    value: job.finishedAt ? (
-                      <span>
-                        {at(job.finishedAt)}
-                        {duration !== null && (
-                          <span className="block text-sm text-ink-3">{fmt(t.jobs.took, { time: formatDuration(t, duration) })}</span>
-                        )}
-                      </span>
-                    ) : (
-                      at(null)
-                    ),
-                  },
-                ]}
-              />
-            </Panel>
+                      },
+                      ...(job.policy.sourceType !== "DIRECTORY"
+                        ? [
+                            {
+                              label: t.jobs.restoreAccount,
+                              value: job.restoreDbUser ? (
+                                <bdi className="code">{job.restoreDbUser}</bdi>
+                              ) : (
+                                <span className="text-ink-2">{t.jobs.restoreAccountPolicy}</span>
+                              ),
+                            },
+                          ]
+                        : []),
+                    ]
+                  : []),
+                ...(copy
+                  ? [
+                      {
+                        label: t.jobs.restoreFrom,
+                        value: source ? (
+                          <Link href={`/${locale}/restore/${source.id}`} className={linkClass}>
+                            {formatDateTime(t, source.createdAt, timezone)}
+                          </Link>
+                        ) : (
+                          at(null)
+                        ),
+                      },
+                      { label: t.jobs.copyTo, value: job.copyTo ?? at(null) },
+                    ]
+                  : []),
+                ...(job.scheduledFor ? [{ label: t.jobs.scheduledFor, value: at(job.scheduledFor) }] : []),
+                { label: t.jobs.queued, value: at(job.createdAt) },
+                { label: t.jobs.started, value: at(job.claimedAt) },
+                {
+                  label: t.jobs.finished,
+                  value: job.finishedAt ? (
+                    <span>
+                      {at(job.finishedAt)}
+                      {duration !== null && (
+                        <span className="block text-sm text-ink-3">{fmt(t.jobs.took, { time: formatDuration(t, duration) })}</span>
+                      )}
+                    </span>
+                  ) : (
+                    at(null)
+                  ),
+                },
+              ]}
+            />
+          </Panel>
+        </div>
 
+        {job.artifacts.length > 0 && (
+          <div className={cx("grid grid-cols-1 gap-5", job.artifacts.length > 1 && "lg:grid-cols-2")}>
             {job.artifacts.map((artifact) => (
               <Panel key={artifact.id} title={t.jobs.file} action={<ArtifactStatusPill t={t} status={artifact.status} />}>
                 <Facts
@@ -257,7 +259,7 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
               </Panel>
             ))}
           </div>
-        </div>
+        )}
 
         <Panel title={t.jobs.log}>
           <JobLog t={t} events={job.events} timezone={timezone} />

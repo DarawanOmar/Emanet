@@ -366,6 +366,14 @@
 /* Base and component rules live in layers so Tailwind utilities can override them. */
 /* ---- base: behave like an installed app, not a web page ---- */
 @layer base {
+  /* No scrollbars anywhere, like a native app: the wheel, trackpad, touch and keys still scroll. */
+  * {
+    scrollbar-width: none;
+  }
+  *::-webkit-scrollbar {
+    display: none;
+  }
+
   html {
     background: var(--paper);
     color: var(--ink);
@@ -509,13 +517,6 @@
   }
   [dir="rtl"] .bar-indeterminate {
     animation-name: slide-x-rtl;
-  }
-
-  .no-scrollbar {
-    scrollbar-width: none;
-  }
-  .no-scrollbar::-webkit-scrollbar {
-    display: none;
   }
 
   /* Captions of the guide's film, in the app's font. */
@@ -1302,18 +1303,6 @@
     .shot-hide-narrow {
       display: none;
     }
-  }
-}
-
-/* ---- the installed app's window ----
- * No scrollbar down the side of the window, like a native app (the wheel,
- * trackpad and keys still scroll). Browser tabs keep theirs. */
-@media (display-mode: standalone), (display-mode: window-controls-overlay), (display-mode: fullscreen) {
-  html {
-    scrollbar-width: none;
-  }
-  html::-webkit-scrollbar {
-    display: none;
   }
 }
 

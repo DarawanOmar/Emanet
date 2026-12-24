@@ -7,6 +7,7 @@ import {
   Clock,
   Copy,
   Cpu,
+  Database,
   FileWarning,
   FlaskConical,
   HardDrive,
@@ -23,7 +24,7 @@ import { RunsChart } from "@/components/runs-chart";
 import { ButtonLink, Card, PageHeader, ScreenSkeleton, cx } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
 import { formatBytes, formatCount, formatDateTime, formatRelative, formatRun } from "@/lib/format";
-import { fmt } from "@/lib/i18n/config";
+import { fmt, isolate } from "@/lib/i18n/config";
 import type { Dict } from "@/lib/i18n/dictionaries/en";
 import { getI18n } from "@/lib/i18n/server";
 import { activeJobs, recentRuns } from "@/lib/server/jobs";
@@ -67,7 +68,7 @@ async function OverviewScreen() {
   const started = o.servers.total > 0 || o.policies.total > 0;
   // Nothing would reach anyone: the switches are off, or there's no email, chat or device with push on.
   const emailOff =
-    !(alertSettings.onFailure || alertSettings.onOffline || alertSettings.onStorage) ||
+    !(alertSettings.onFailure || alertSettings.onOffline || alertSettings.onStorage || alertSettings.onSize || alertSettings.onDisk) ||
     ((!mailConfigured() || alertSettings.to.length === 0) && pushDevices === 0 && chats.length === 0);
   const linkClass = "font-semibold underline decoration-gold decoration-2 underline-offset-4";
 
@@ -124,7 +125,7 @@ async function OverviewScreen() {
       )}
 
       {o.policies.total > 0 && (
-        <div className="grid animate-rise grid-cols-1 items-start gap-5 lg:grid-cols-3">
+        <div className="grid animate-rise grid-cols-1 gap-5 lg:grid-cols-3">
           <Panel title={t.overview.chartTitle} className="lg:col-span-2">
             {days.some((d) => d.ok + d.failed > 0) ? <RunsChart data={days} /> : <Empty>{t.overview.chartEmpty}</Empty>}
           </Panel>
@@ -138,7 +139,7 @@ async function OverviewScreen() {
                   <li key={policy.id}>
                     <Link
                       href={`${base}/backups/${policy.id}`}
-                      className="press hover-surface flex items-center gap-3 rounded-2xl px-3 py-2.5"
+                      className="press hover-surface flex items-center gap-3 rounded-2xl px-3 py-1"
                     >
                       <span aria-hidden className="grid size-9 shrink-0 place-items-center rounded-xl bg-surface-2 text-ink-2">
                         <Clock className="size-[1.125rem]" strokeWidth={1.75} />
@@ -184,6 +185,7 @@ const ALERT_ICON: Record<Alert["kind"], LucideIcon> = {
   worker: Cpu,
   storageFailing: HardDrive,
   serverOffline: Server,
+  diskLow: Database,
   policyFailed: X,
   testFailed: FlaskConical,
   missing: FileWarning,
@@ -196,6 +198,7 @@ const ALERT_TONE: Record<Alert["kind"], "neg" | "warn"> = {
   worker: "neg",
   storageFailing: "neg",
   serverOffline: "warn",
+  diskLow: "warn",
   policyFailed: "neg",
   testFailed: "neg",
   missing: "neg",
@@ -214,6 +217,8 @@ function alertText(t: Dict, alert: Alert, timezone: string) {
       return alert.lastSeenAt
         ? fmt(a.serverOffline, { name: alert.name, time: formatRelative(t, alert.lastSeenAt) })
         : fmt(a.serverNeverSeen, { name: alert.name });
+    case "diskLow":
+      return fmt(a.diskLow, isolate({ name: alert.name, free: formatBytes(alert.free) }));
     case "policyFailed":
       return fmt(a.policyFailed, { name: alert.name });
     case "testFailed":
@@ -236,6 +241,7 @@ function alertHref(base: string, alert: Alert) {
     case "storageFailing":
       return `${base}/storage`;
     case "serverOffline":
+    case "diskLow":
       return `${base}/servers/${alert.id}`;
     case "policyFailed":
     case "testFailed":

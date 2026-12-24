@@ -126,8 +126,8 @@ export function Sheet({
             ref={scrollRef}
             className={
               footer
-                ? "no-scrollbar min-h-0 overflow-y-auto overscroll-contain px-5 pb-4"
-                : "no-scrollbar min-h-0 overflow-y-auto overscroll-contain px-5 pb-[calc(1.25rem+var(--safe-bottom))] group-data-keyboard/sheet:pb-5"
+                ? "min-h-0 overflow-y-auto overscroll-contain px-5 pb-4"
+                : "min-h-0 overflow-y-auto overscroll-contain px-5 pb-[calc(1.25rem+var(--safe-bottom))] group-data-keyboard/sheet:pb-5"
             }
           >
             {children}

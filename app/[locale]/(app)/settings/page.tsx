@@ -57,21 +57,19 @@ async function Settings() {
     <>
       <PageHeader title={t.settings.title} />
       {/*
-        A bento in two stacks that don't share heights, so a tall tile on one
-        side never stretches the other. Measured against the screen's own
+        A bento in two stacks that end level: what one side is shorter by is
+        shared out over its tiles. Measured against the screen's own
         width (the rail takes part of the window).
           wide:   account · two-factor     │ language & time zone
                   email alerts             │ notifications on this device
-                  Slack · Telegram         │
-                                           │ appearance
-                  agents                   │
-                  Emanet guide             │
-                  guides · audit log       │
+                  Slack · Telegram         │ appearance
+                  agents                   │ Emanet guide
+                  audit log                │ guides
         Below that the stacks dissolve (display: contents) into one list —
         two columns on a tablet, one on a phone — in the order-* order.
       */}
       <div className="@container animate-rise">
-        <div className="grid grid-cols-1 gap-4 @3xl:grid-cols-2 @6xl:grid-cols-12 @6xl:items-start @6xl:gap-5">
+        <div className="grid grid-cols-1 gap-4 @3xl:grid-cols-2 @6xl:grid-cols-12 @6xl:gap-5">
           <div className="contents @6xl:col-span-8 @6xl:grid @6xl:grid-cols-2 @6xl:gap-5">
             <Card className="order-1 flex flex-col @6xl:order-none">
               <CardHeader icon={UserRound} title={t.settings.account} />
@@ -119,21 +117,7 @@ async function Settings() {
               version={release?.version ?? null}
             />
             <LinkTile
-              className="order-7 @3xl:col-span-2 @6xl:order-none"
-              href={`/${locale}/settings/emanet-guide`}
-              icon={Compass}
-              title={t.settings.emanetGuide}
-              hint={t.settings.emanetGuideHint}
-            />
-            <LinkTile
-              className="order-8 @6xl:order-none"
-              href={`/${locale}/settings/guides`}
-              icon={BookOpen}
-              title={t.settings.guides}
-              hint={t.settings.guidesHint}
-            />
-            <LinkTile
-              className="order-9 @6xl:order-none"
+              className="order-9 @6xl:order-none @6xl:col-span-2"
               href={`/${locale}/settings/audit`}
               icon={ScrollText}
               title={t.settings.auditLog}
@@ -181,6 +165,20 @@ async function Settings() {
             )}
 
             <AppearanceCard className="order-5 @3xl:col-span-2 @6xl:order-none @6xl:col-span-1" />
+            <LinkTile
+              className="order-7 @3xl:col-span-2 @6xl:order-none @6xl:col-span-1"
+              href={`/${locale}/settings/emanet-guide`}
+              icon={Compass}
+              title={t.settings.emanetGuide}
+              hint={t.settings.emanetGuideHint}
+            />
+            <LinkTile
+              className="order-8 @6xl:order-none"
+              href={`/${locale}/settings/guides`}
+              icon={BookOpen}
+              title={t.settings.guides}
+              hint={t.settings.guidesHint}
+            />
           </div>
         </div>
       </div>
@@ -205,19 +203,16 @@ function LinkTile({
   return (
     <Link
       href={href}
-      className={cx("press hover-surface flex flex-col gap-5 rounded-3xl bg-surface p-5 shadow-card", className)}
+      className={cx("press hover-surface flex items-center gap-3 rounded-3xl bg-surface p-5 shadow-card", className)}
     >
-      <span className="flex items-start justify-between gap-3">
-        <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-surface-2 text-ink-2">
-          <Icon aria-hidden className="size-5" strokeWidth={1.75} />
-        </span>
-        <ChevronRight aria-hidden className="size-5 shrink-0 text-ink-3 rtl:rotate-180" />
+      <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-surface-2 text-ink-2">
+        <Icon aria-hidden className="size-5" strokeWidth={1.75} />
       </span>
-      {/* At the bottom, level with the tiles beside it. */}
-      <span className="mt-auto block">
-        <span className="block text-lg font-semibold">{title}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-lg leading-snug font-semibold">{title}</span>
         <span className="mt-0.5 block text-sm text-ink-2">{hint}</span>
       </span>
+      <ChevronRight aria-hidden className="size-5 shrink-0 text-ink-3 rtl:rotate-180" />
     </Link>
   );
 }

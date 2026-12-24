@@ -6,13 +6,12 @@ import { cx } from "@/components/ui";
 /** Dashboard building blocks (server-safe, no hooks). */
 
 /**
- * The centred column every screen keeps to: it fills the space beside the
- * rail, up to 100rem so lines don't run on forever on very wide monitors.
- * Goes round the page's Suspense, so the loading placeholder has the page's
+ * The column every screen keeps to: all the space beside the rail, however
+ * wide the window is (the layout pads its sides). Goes round the page's Suspense, so the loading placeholder has the page's
  * width.
  */
 export function Column({ children }: { children: ReactNode }) {
-  return <div className="mx-auto w-full max-w-[100rem]">{children}</div>;
+  return <div className="w-full">{children}</div>;
 }
 
 export function Panel({
@@ -101,17 +100,19 @@ export function Pill({ tone = "neutral", children }: { tone?: Tone; children: Re
   );
 }
 
-/** Label / value pairs, two columns on wide screens. */
+/** Label / value pairs: two columns on wide screens, four in a panel as wide as the page. */
 export function Facts({ items }: { items: Array<{ label: string; value: ReactNode }> }) {
   return (
-    <dl className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
-      {items.map((item) => (
-        <div key={item.label} className="min-w-0">
-          <dt className="text-sm text-ink-3">{item.label}</dt>
-          <dd className="mt-0.5 break-words">{item.value}</dd>
-        </div>
-      ))}
-    </dl>
+    <div className="@container">
+      <dl className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2 @7xl:grid-cols-4">
+        {items.map((item) => (
+          <div key={item.label} className="min-w-0">
+            <dt className="text-sm text-ink-3">{item.label}</dt>
+            <dd className="mt-0.5 break-words">{item.value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
   );
 }
 
@@ -128,14 +129,12 @@ export function RowLink({ href, children }: { href: string; children: ReactNode 
 }
 
 /**
- * Cards side by side: one column on phones, two, then three as space grows.
- * Sized by the space the screen has (not the window, which includes the rail).
+ * Cards side by side: one column on phones, more as space grows. They share
+ * the whole width, so a few cards leave no empty space beside them.
  */
 export function CardGrid({ children }: { children: ReactNode }) {
   return (
-    <div className="@container animate-rise">
-      <div className="grid grid-cols-1 gap-4 @3xl:grid-cols-2 @6xl:grid-cols-3 @6xl:gap-5">{children}</div>
-    </div>
+    <div className="grid animate-rise grid-cols-[repeat(auto-fit,minmax(min(100%,22rem),1fr))] gap-4 xl:gap-5">{children}</div>
   );
 }
 

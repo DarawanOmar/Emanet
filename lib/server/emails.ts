@@ -55,6 +55,20 @@ export type NotificationData = {
   COPY_FAILED: { jobId: string; policyName: string; serverName: string; storageName: string; attempts: number; error: string; at: string };
   WORKER_DOWN: { lastSeenAt: string | null };
   WORKER_UP: { at: string };
+  BACKUP_SIZE: { jobId: string; policyName: string; serverName: string; change: "SHRANK" | "GREW"; size: number; usual: number };
+  DISK_LOW: { serverId: string; serverName: string; free: number; total: number | null };
+  WEEKLY_SUMMARY: {
+    succeeded: number;
+    failed: number;
+    failedPolicies: string[];
+    testsPassed: number;
+    testsFailed: number;
+    /** Verified backups in storage now, and their size with every copy. */
+    stored: number;
+    storedBytes: number;
+    /** How many things the overview lists. */
+    attention: number;
+  };
 };
 
 type RestoreData = {
@@ -184,6 +198,47 @@ function content<K extends NotificationKind>(t: Dict, kind: K, raw: Notification
     }
     case "WORKER_UP":
       return { subject: t.emails.workerUpSubject, lines: [t.emails.workerUpBody], link: base };
+    case "BACKUP_SIZE": {
+      const d = raw as NotificationData["BACKUP_SIZE"];
+      const vars = { policy: d.policyName, server: d.serverName, size: formatBytes(d.size), usual: formatBytes(d.usual) };
+      const shrank = d.change === "SHRANK";
+      return {
+        subject: fmt(shrank ? t.emails.shrankSubject : t.emails.grewSubject, vars),
+        lines: [fmt(t.emails.sizeBody, vars), shrank ? t.emails.shrankCheck : t.emails.grewCheck],
+        link: `${base}/history/${d.jobId}`,
+      };
+    }
+    case "DISK_LOW": {
+      const d = raw as NotificationData["DISK_LOW"];
+      const vars = { server: d.serverName, free: formatBytes(d.free), total: formatBytes(d.total ?? 0) };
+      return {
+        subject: fmt(t.emails.diskSubject, vars),
+        lines: [fmt(d.total ? t.emails.diskBody : t.emails.diskBodyNoTotal, vars), t.emails.diskEffect],
+        link: `${base}/servers/${d.serverId}`,
+      };
+    }
+    case "WEEKLY_SUMMARY": {
+      const d = raw as NotificationData["WEEKLY_SUMMARY"];
+      const none = d.succeeded + d.failed === 0;
+      return {
+        subject:
+          d.failed > 0
+            ? fmt(t.emails.weeklyFailedSubject, { n: d.failed })
+            : none
+              ? t.emails.weeklyNoneSubject
+              : d.attention > 0
+                ? t.emails.weeklyLookSubject
+                : t.emails.weeklyOkSubject,
+        lines: [
+          none ? t.emails.weeklyNone : fmt(t.emails.weeklyBackups, { ok: d.succeeded, failed: d.failed }),
+          ...(d.failedPolicies.length > 0 ? [fmt(t.emails.weeklyFailed, { names: d.failedPolicies.join(", ") })] : []),
+          ...(d.testsPassed + d.testsFailed > 0 ? [fmt(t.emails.weeklyTests, { ok: d.testsPassed, failed: d.testsFailed })] : []),
+          fmt(t.emails.weeklyStored, { n: d.stored, size: formatBytes(d.storedBytes) }),
+          d.attention > 0 ? fmt(t.emails.weeklyAttention, { n: d.attention }) : t.emails.weeklyHealthy,
+        ],
+        link: base,
+      };
+    }
     default: {
       const d = raw as NotificationData["STORAGE_ERROR"];
       const vars = { storage: d.storageName, bucket: d.bucket, time: at(d.at), n: d.count ?? 0 };

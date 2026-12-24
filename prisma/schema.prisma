@@ -121,6 +121,11 @@ enum NotificationKind {
   /// The worker stopped (sent by the web app), and runs again.
   WORKER_DOWN
   WORKER_UP
+  /// A backup is far smaller or larger than the ones before it.
+  BACKUP_SIZE
+  /// A server's disk is almost full.
+  DISK_LOW
+  WEEKLY_SUMMARY
 }
 
 enum NotificationStatus {
@@ -207,6 +212,10 @@ model Server {
   agentVersion      String?
   ipAddress         String?
   diskFreeBytes     BigInt?
+  /// Agents from 0.8.0 on.
+  diskTotalBytes    BigInt?
+  /// When the "disk almost full" alert went out; cleared when there is room again.
+  diskLowNotifiedAt DateTime?
   enrolledAt        DateTime?
   lastSeenAt        DateTime?
   /// When the "agent offline" email went out; cleared when the agent is back.

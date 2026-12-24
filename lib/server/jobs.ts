@@ -22,6 +22,7 @@ import { db } from "@/lib/server/db";
 import { filesFor, type Seen, type StorageFiles, type StoredFile } from "@/lib/server/files";
 import { notify } from "@/lib/server/notifications";
 import { policySourceSelect, savedSource, sourceOf } from "@/lib/server/source";
+import { checkBackupSize } from "@/lib/server/size-check";
 import { messageOf } from "@/lib/server/storage";
 
 /**
@@ -333,7 +334,7 @@ export async function notifyRestore(jobId: string, kind: "RESTORE_FAILED" | "RES
   });
 }
 
-/** Queues the email about a finished run (sent if that alert is switched on). */
+/** Queues the alerts about a finished run (sent if their switches are on). */
 async function notifyRun(jobId: string, kind: "BACKUP_FAILED" | "BACKUP_SUCCEEDED") {
   const job = await db.job.findUnique({
     where: { id: jobId },
@@ -368,6 +369,7 @@ async function notifyRun(jobId: string, kind: "BACKUP_FAILED" | "BACKUP_SUCCEEDE
       durationMs: job.claimedAt && job.finishedAt ? job.finishedAt.getTime() - job.claimedAt.getTime() : null,
       at,
     });
+    await checkBackupSize(jobId);
   }
 }
 

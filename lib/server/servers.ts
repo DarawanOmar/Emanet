@@ -45,6 +45,7 @@ const serverSelect = {
   agentVersion: true,
   ipAddress: true,
   diskFreeBytes: true,
+  diskTotalBytes: true,
   enrolledAt: true,
   lastSeenAt: true,
   createdAt: true,

@@ -4,6 +4,7 @@ import { flagOfflineAgents } from "@/lib/server/agent";
 import { queueDueTests } from "@/lib/server/auto-test";
 import { queueMissingCopies } from "@/lib/server/copies";
 import { db } from "@/lib/server/db";
+import { flagLowDisks } from "@/lib/server/disk";
 import { enqueueBackup, finishFailed, logJob } from "@/lib/server/jobs";
 import { pruneHistory } from "@/lib/server/history";
 import { pruneNotifications, sendPendingNotifications } from "@/lib/server/notifications";
@@ -12,6 +13,7 @@ import { ONLINE_WINDOW_MS } from "@/lib/server/overview";
 import { autoCleanAll } from "@/lib/server/retention";
 import { markWorkerAlive } from "@/lib/server/settings";
 import { recheckDueBackups, testDueStorage } from "@/lib/server/verify";
+import { queueWeeklySummary } from "@/lib/server/weekly";
 
 /**
  * What the worker process does on every tick (worker/worker.ts). Each step
@@ -148,6 +150,7 @@ export async function tick(now = new Date()): Promise<TickReport> {
   const copying = await step("extra copies", () => queueMissingCopies(now));
   const testing = await step("test restores", () => queueDueTests(now));
   const offline = await step("offline agents", () => flagOfflineAgents(now));
+  const lowDisk = await step("disk space", () => flagLowDisks(now));
   const overdue = await step("overdue backups", () => flagOverduePolicies(now));
   const checks = await step("backup checks", () => recheckDueBackups(now));
   const tests = await step("storage tests", () => testDueStorage(now));
@@ -159,6 +162,7 @@ export async function tick(now = new Date()): Promise<TickReport> {
     });
     await step("history", () => pruneHistory(now));
   }
+  const weekly = await step("weekly summary", () => queueWeeklySummary(now));
   // Last, and as of now (not the tick's start), so alerts raised by the steps above go out in this same tick.
   const mail = await step("email", () => sendPendingNotifications(new Date()));
   return {
@@ -167,11 +171,13 @@ export async function tick(now = new Date()): Promise<TickReport> {
     copying: copying ?? 0,
     testing: testing ?? 0,
     offline: offline ?? 0,
+    "low disk": lowDisk ?? 0,
     overdue: overdue ?? 0,
     checked: checks?.checked ?? 0,
     missing: checks?.missing ?? 0,
     "storage failing": tests?.failed ?? 0,
     deleted: cleaned ?? 0,
+    "weekly summary": weekly ?? 0,
     emailed: mail?.sent ?? 0,
     "email failed": mail?.failed ?? 0,
     pushed: mail?.pushed ?? 0,

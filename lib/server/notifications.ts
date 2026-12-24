@@ -24,6 +24,9 @@ export type NotificationSettings = {
   onSuccess: boolean;
   onOffline: boolean;
   onStorage: boolean;
+  onSize: boolean;
+  onDisk: boolean;
+  weekly: boolean;
   locale: Locale;
 };
 
@@ -35,7 +38,7 @@ const EMAIL = /^[^\s@,;<>"]+@[^\s@,;<>".]+(\.[^\s@,;<>".]+)+$/;
  * Which switch under Settings lets each kind through. Restores have none:
  * they are rare, started by hand, and someone is waiting for the result.
  */
-const SWITCH: Record<NotificationKind, "onFailure" | "onSuccess" | "onOffline" | "onStorage" | null> = {
+const SWITCH: Record<NotificationKind, Exclude<keyof NotificationSettings, "to" | "locale"> | null> = {
   BACKUP_FAILED: "onFailure",
   BACKUP_SUCCEEDED: "onSuccess",
   BACKUP_OVERDUE: "onFailure",
@@ -47,6 +50,9 @@ const SWITCH: Record<NotificationKind, "onFailure" | "onSuccess" | "onOffline" |
   COPY_FAILED: "onStorage",
   WORKER_DOWN: "onOffline",
   WORKER_UP: "onOffline",
+  BACKUP_SIZE: "onSize",
+  DISK_LOW: "onDisk",
+  WEEKLY_SUMMARY: "weekly",
 };
 
 /** The kind's switch is on (by email and push alike). */
@@ -82,7 +88,7 @@ export function parseRecipients(text: string): string[] | null {
   });
 }
 
-/** Saved settings; before anything is saved, the owner's address with failures, offline and storage on. */
+/** Saved settings; before anything is saved, the owner's address with everything on but successes. */
 export async function getNotificationSettings(): Promise<NotificationSettings> {
   const row = await db.setting.findUnique({ where: { key: KEY } });
   const saved = (row?.value && typeof row.value === "object" && !Array.isArray(row.value) ? row.value : {}) as Record<
@@ -101,6 +107,9 @@ export async function getNotificationSettings(): Promise<NotificationSettings> {
     onSuccess: flag(saved.onSuccess, false),
     onOffline: flag(saved.onOffline, true),
     onStorage: flag(saved.onStorage, true),
+    onSize: flag(saved.onSize, true),
+    onDisk: flag(saved.onDisk, true),
+    weekly: flag(saved.weekly, true),
     locale: typeof saved.locale === "string" && isLocale(saved.locale) ? saved.locale : "en",
   };
 }

@@ -362,7 +362,7 @@ export function EmanetGuide({ appUrl }: { appUrl: string }) {
         <Sub>What one call looks like</Sub>
         <Code>
           <Dim># the agent → the app</Dim>
-          {`\nPOST ${appUrl}/api/agent/v1/heartbeat\nAuthorization: Bearer <agent token>\nContent-Type: application/json\n\n{ "hostname": "shop-vps", "os": "Ubuntu 24.04 LTS", "arch": "x64",\n  "agentVersion": "0.4.0", "diskFreeBytes": 41234567890, "busy": false }\n\n`}
+          {`\nPOST ${appUrl}/api/agent/v1/heartbeat\nAuthorization: Bearer <agent token>\nContent-Type: application/json\n\n{ "hostname": "shop-vps", "os": "Ubuntu 24.04 LTS", "arch": "x64",\n  "agentVersion": "0.8.0", "diskFreeBytes": 41234567890, "diskTotalBytes": 84825604096,\n  "busy": false }\n\n`}
           <Dim># the app → the agent</Dim>
           {`\n{ "ok": true, "serverTime": "2026-12-10T09:00:00.000Z" }`}
         </Code>

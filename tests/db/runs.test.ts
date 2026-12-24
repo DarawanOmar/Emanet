@@ -48,6 +48,9 @@ const load = async () => ({
   ...(await import("../../lib/server/notifications")),
   ...(await import("../../lib/server/chat")),
   ...(await import("../../lib/server/copies")),
+  ...(await import("../../lib/server/agent")),
+  ...(await import("../../lib/server/disk")),
+  ...(await import("../../lib/server/weekly")),
   uploadResumable: (await import("../../agent/src/upload")).uploadResumable,
 });
 type App = Awaited<ReturnType<typeof load>>;
@@ -56,6 +59,8 @@ let app: App;
 let s3: Awaited<ReturnType<typeof startFakeS3>>;
 let google: Awaited<ReturnType<typeof startFakeDrive>>;
 let chat: Awaited<ReturnType<typeof startFakeChat>>;
+/** Second buckets: closed at the end even if their test failed, or the process never exits. */
+const others: Array<Awaited<ReturnType<typeof startFakeS3>>> = [];
 let serverId = "";
 let storageId = "";
 let count = 0;
@@ -73,7 +78,7 @@ before(async () => {
 after(async () => {
   if (!url) return;
   await app.db.$disconnect();
-  await s3.close();
+  await Promise.all([s3, ...others].map((server) => server.close()));
   await google.close();
   await chat.close();
 });
@@ -501,7 +506,7 @@ const DAY = 24 * HOUR;
 const alertsOf = (kind: Prisma.NotificationWhereInput["kind"]) => app.db.notification.findMany({ where: { kind }, orderBy: { id: "asc" } });
 /** Alerts are only queued when someone receives them. */
 const withRecipient = () =>
-  app.saveNotificationSettings({ to: ["owner@example.com"], onFailure: true, onSuccess: false, onOffline: true, onStorage: true, locale: "en" });
+  app.saveNotificationSettings({ to: ["owner@example.com"], onFailure: true, onSuccess: false, onOffline: true, onStorage: true, onSize: true, onDisk: true, weekly: true, locale: "en" });
 
 test("an overdue policy is reported once, and again after a new backup", { skip }, async () => {
   await withRecipient();
@@ -691,7 +696,7 @@ test("the policy form: test restores and their account", { skip }, async () => {
 test("alerts reach Slack and Telegram, and only the one that failed is retried", { skip }, async () => {
   const hello = { subject: "Hello", lines: ["Connected"], link: "http://localhost/en" };
   const token = `123456789:${"A".repeat(35)}`;
-  await app.saveNotificationSettings({ to: [], onFailure: true, onSuccess: false, onOffline: true, onStorage: true, locale: "en" });
+  await app.saveNotificationSettings({ to: [], onFailure: true, onSuccess: false, onOffline: true, onStorage: true, onSize: true, onDisk: true, weekly: true, locale: "en" });
   await app.db.notification.deleteMany();
   const stopped = { since: new Date().toISOString() } as never;
   await app.notify("WORKER_DOWN", stopped);
@@ -738,12 +743,149 @@ test("alerts reach Slack and Telegram, and only the one that failed is retried",
   await app.disconnectChat("telegram");
 });
 
+// ─── Early warnings ──────────────────────────────────────────────────────────
+
+test("a backup much smaller than the ones before it is reported, once", { skip }, async () => {
+  await withRecipient();
+  const { id } = await policy();
+  const mine = async () => (await alertsOf("BACKUP_SIZE")).filter((row) => jobIds.includes((row.data as { jobId: string }).jobId));
+  const jobIds: string[] = [];
+  /** A backup that weighs `size` by the time it is checked. */
+  const sized = async (size: number) => {
+    const run = await upload(id);
+    jobIds.push(run.jobId);
+    await run.finish();
+    await app.db.artifact.updateMany({ where: { jobId: run.jobId }, data: { size: BigInt(size) } });
+    return run.jobId;
+  };
+  // The real files are a few bytes: far smaller than these.
+  for (let n = 0; n < 3; n++) await sized(50 * MiB);
+  assert.equal((await mine()).length, 0, "nothing usual to compare with yet");
+  // Deleted by the keep rule: still a size to compare with.
+  await app.db.artifact.updateMany({ where: { policyId: id }, data: { status: "DELETED", deletedAt: new Date() } });
+
+  const small = await upload(id);
+  jobIds.push(small.jobId);
+  assert.ok((await small.finish()).ok);
+  assert.equal((await small.now()).job.status, "SUCCEEDED");
+  let rows = await mine();
+  assert.equal(rows.length, 1);
+  assert.deepEqual({ ...(rows[0].data as object), size: 0 }, { jobId: small.jobId, policyName: "Shop", serverName: `Server ${count}`, change: "SHRANK", size: 0, usual: 50 * MiB });
+  assert.equal(await app.db.jobEvent.count({ where: { jobId: small.jobId, level: "WARN", message: { startsWith: "Unusual size" } } }), 1);
+
+  await backup(id);
+  rows = await mine();
+  assert.equal(rows.length, 1, "the next one is just as small: no news");
+
+  // Another database under the same policy has its own usual size.
+  await app.db.artifact.updateMany({ where: { policyId: id }, data: { size: BigInt(50 * MiB) } });
+  await app.db.backupPolicy.update({ where: { id }, data: { dbName: "blog" } });
+  const other = await backup(id);
+  assert.equal((await alertsOf("BACKUP_SIZE")).some((row) => (row.data as { jobId: string }).jobId === other.jobId), false);
+});
+
+test("an almost full disk is reported once, and again after there was room", { skip }, async () => {
+  await withRecipient();
+  const mine = async () => (await alertsOf("DISK_LOW")).filter((row) => (row.data as { serverId: string }).serverId === serverId).length;
+  const credential = await app.db.agentCredential.findFirstOrThrow({ where: { serverId } });
+  const beat = (free: unknown, total: unknown = 50 * 1024 * MiB) =>
+    app.recordHeartbeat({ serverId, serverName: "x", credentialId: credential.id }, { hostname: "h", os: "o", arch: "a", agentVersion: "0.8.0", diskFreeBytes: free, diskTotalBytes: total } as never, null);
+  const listed = async () => (await app.getAlerts()).some((alert) => alert.kind === "diskLow" && alert.id === serverId);
+
+  await beat(6 * 1024 * MiB);
+  await app.flagLowDisks();
+  assert.equal(await mine(), 0);
+
+  // While a backup runs its own file takes the room, and it is given back after.
+  await beat(4 * 1024 * MiB);
+  const run = await upload((await policy()).id);
+  await app.flagLowDisks();
+  assert.equal(await mine(), 0, "running");
+  await run.finish();
+  await app.flagLowDisks();
+  assert.equal(await mine(), 0, "just finished");
+  await app.db.job.updateMany({ where: { serverId }, data: { finishedAt: new Date(Date.now() - HOUR) } });
+
+  await Promise.all([app.flagLowDisks(), app.flagLowDisks()]);
+  await app.flagLowDisks();
+  assert.equal(await mine(), 1);
+  assert.equal(await listed(), true);
+
+  await beat(5.5 * 1024 * MiB);
+  await app.flagLowDisks();
+  assert.equal(await listed(), true, "barely over the limit isn't room yet");
+  await beat(20 * 1024 * MiB);
+  await app.flagLowDisks();
+  assert.equal(await listed(), false);
+  await beat(1024 * MiB);
+  await app.flagLowDisks();
+  assert.equal(await mine(), 2);
+
+  // An older agent says how much is free, not of how much; nonsense is dropped.
+  await beat(30 * 1024 * MiB, null);
+  assert.equal((await app.db.server.findUniqueOrThrow({ where: { id: serverId } })).diskTotalBytes, null);
+  await beat("a lot", -5);
+  const { diskFreeBytes, diskTotalBytes } = await app.db.server.findUniqueOrThrow({ where: { id: serverId } });
+  assert.deepEqual([diskFreeBytes, diskTotalBytes], [null, null]);
+});
+
+test("the weekly summary goes out once a week, with the week's numbers", { skip }, async () => {
+  await withRecipient();
+  await app.setTimezone("UTC");
+  await app.db.setting.deleteMany({ where: { key: "summary.weekly" } });
+  // From an earlier run on the same database.
+  await app.db.job.deleteMany({ where: { finishedAt: { gte: new Date("2031-01-01T00:00:00Z") } } });
+  await app.db.notification.deleteMany({ where: { kind: "WEEKLY_SUMMARY" } });
+  const sent = () => alertsOf("WEEKLY_SUMMARY");
+  const wednesday = new Date("2031-01-08T12:00:00Z");
+  const monday = new Date("2031-01-13T08:00:10Z");
+  assert.equal(await app.queueWeeklySummary(wednesday), 0, "nothing right after an update");
+  assert.equal(await app.queueWeeklySummary(new Date("2031-01-13T07:59:00Z")), 0);
+
+  const { id } = await policy({ name: "Weekly" });
+  const at = (iso: string) => new Date(iso);
+  const run = (status: "SUCCEEDED" | "FAILED" | "CANCELED", finishedAt: Date, scheduledFor: Date | null = null, more: object = {}) =>
+    app.db.job.create({ data: { kind: "BACKUP", trigger: "SCHEDULE", status, policyId: id, serverId, finishedAt, scheduledFor, ...more } });
+  const slot = at("2031-01-09T02:00:00Z");
+  await run("FAILED", at("2031-01-09T02:01:00Z"), slot);
+  await run("SUCCEEDED", at("2031-01-09T02:10:00Z"), slot); // the retry
+  await run("FAILED", at("2031-01-10T02:01:00Z"), at("2031-01-10T02:00:00Z"));
+  await run("FAILED", at("2031-01-10T02:10:00Z"), at("2031-01-10T02:00:00Z"));
+  await run("SUCCEEDED", at("2031-01-11T10:00:00Z"));
+  await run("CANCELED", at("2031-01-11T11:00:00Z"));
+  await run("SUCCEEDED", at("2031-01-13T08:00:05Z")); // next week's
+  await run("SUCCEEDED", at("2031-01-12T03:00:00Z"), null, { kind: "RESTORE", restoreMode: "TEST" });
+  await run("SUCCEEDED", at("2031-01-12T04:00:00Z"), null, { kind: "RESTORE", restoreMode: "NEW_TARGET" });
+
+  const queued = await Promise.all([app.queueWeeklySummary(monday), app.queueWeeklySummary(monday)]);
+  assert.equal(queued[0] + queued[1], 1, "two workers, one summary");
+  assert.equal(await app.queueWeeklySummary(new Date(monday.getTime() + HOUR)), 0);
+  const [row, ...more] = await sent();
+  assert.equal(more.length, 0);
+  const data = row.data as Record<string, unknown>;
+  assert.deepEqual([data.succeeded, data.failed, data.failedPolicies, data.testsPassed, data.testsFailed], [2, 1, ["Weekly"], 1, 0]);
+
+  // A new time zone moves Monday 08:00 by hours: that isn't a new week.
+  await app.setTimezone("America/New_York");
+  assert.equal(await app.queueWeeklySummary(at("2031-01-13T20:00:00Z")), 0);
+  assert.equal(await app.queueWeeklySummary(at("2031-01-20T14:00:00Z")), 1);
+  await app.setTimezone("UTC");
+
+  // Switched off, a week passes without one, and none is saved up.
+  await app.saveNotificationSettings({ ...(await app.getNotificationSettings()), weekly: false });
+  await app.queueWeeklySummary(at("2031-01-27T09:00:00Z"));
+  await withRecipient();
+  assert.equal(await app.queueWeeklySummary(at("2031-01-28T09:00:00Z")), 0);
+  assert.equal((await sent()).length, 2);
+});
+
 // ─── Two storages ────────────────────────────────────────────────────────────
 
 /** A second bucket on its own "provider", and a policy that uses both; its agent is up to date and online. */
 async function twoStorages(data: Partial<Prisma.BackupPolicyUncheckedCreateInput> = {}) {
   await app.db.backupPolicy.updateMany({ data: { paused: true } });
   const other = await startFakeS3();
+  others.push(other);
   const { id: second } = await app.db.storageConnection.create({
     data: { name: "Second", provider: "OTHER", endpoint: other.url, region: "us-east-1", bucket: "good", prefix: "copies/", forcePathStyle: true, accessKeyId: "k", secretKeyEnc: app.sealSecret("s"), status: "OK" },
   });
@@ -817,6 +959,7 @@ test("two storages: when one refuses, the backup counts and only the copy is mad
 
   // Three tries, further and further apart, then one alert.
   await withRecipient();
+  await app.db.notification.deleteMany({ where: { kind: "COPY_FAILED" } });
   let now = Date.now();
   for (const wait of [0, 16 * 60_000, 3 * HOUR]) {
     if (wait) assert.equal(await app.queueMissingCopies(new Date(now + 60_000)), 0, "it waits first");

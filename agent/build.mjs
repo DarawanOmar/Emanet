@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 // AGENT_VERSION overrides it for a test build (e.g. to try self-update locally).
-const VERSION = process.env.AGENT_VERSION || "0.7.0";
+const VERSION = process.env.AGENT_VERSION || "0.8.0";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const outfile = path.join(root, "dist", "agent.js");

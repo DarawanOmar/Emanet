@@ -49,6 +49,7 @@ export type Alert =
   | { kind: "worker" }
   | { kind: "storageFailing"; id: string; name: string; error: string | null }
   | { kind: "serverOffline"; id: string; name: string; lastSeenAt: Date | null }
+  | { kind: "diskLow"; id: string; name: string; free: number }
   | { kind: "policyFailed"; id: string; name: string; jobId: string; error: string | null }
   | { kind: "testFailed"; id: string; name: string; jobId: string }
   | { kind: "missing"; id: string; name: string; count: number }
@@ -56,7 +57,7 @@ export type Alert =
   | { kind: "policyStale"; id: string; name: string; since: Date | null };
 
 export async function getAlerts(now = new Date()): Promise<Alert[]> {
-  const [workerSeenAt, storages, servers, policies, missing, overdue, late, tested] = await Promise.all([
+  const [workerSeenAt, storages, servers, policies, missing, overdue, late, tested, full] = await Promise.all([
     getWorkerSeenAt(),
     db.storageConnection.findMany({ where: { status: "FAILED" }, select: { id: true, name: true, lastError: true } }),
     db.server.findMany({
@@ -100,6 +101,16 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
       },
       orderBy: { name: "asc" },
     }),
+    // Marked by the worker (disk.ts). One that is offline is listed as that.
+    db.server.findMany({
+      where: {
+        diskLowNotifiedAt: { not: null },
+        credentials: { some: { revokedAt: null } },
+        lastSeenAt: { gte: new Date(now.getTime() - ONLINE_WINDOW_MS) },
+      },
+      select: { id: true, name: true, diskFreeBytes: true },
+      orderBy: { name: "asc" },
+    }),
   ]);
 
   const alerts: Alert[] = [];
@@ -109,6 +120,8 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
   }
   for (const s of storages) alerts.push({ kind: "storageFailing", id: s.id, name: s.name, error: s.lastError });
   for (const s of servers) alerts.push({ kind: "serverOffline", id: s.id, name: s.name, lastSeenAt: s.lastSeenAt });
+
+  for (const s of full) alerts.push({ kind: "diskLow", id: s.id, name: s.name, free: Number(s.diskFreeBytes ?? 0) });
 
   // A failure that's being retried right now isn't news yet.
   for (const p of policies) {

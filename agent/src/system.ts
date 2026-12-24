@@ -48,22 +48,29 @@ export function watchDisk(dir: string, onLow: (free: number) => void): () => voi
   return stop;
 }
 
-/** Free space where backups are written before upload. */
-export async function freeBytes(dir: string): Promise<number | null> {
+/** The disk where backups are written before upload. */
+async function diskSpace(dir: string): Promise<{ free: number; total: number } | null> {
   try {
     const stats = await statfs(dir);
-    return Number(stats.bavail) * Number(stats.bsize);
+    return { free: Number(stats.bavail) * Number(stats.bsize), total: Number(stats.blocks) * Number(stats.bsize) };
   } catch {
     return null;
   }
 }
 
+/** Free space where backups are written before upload. */
+export async function freeBytes(dir: string): Promise<number | null> {
+  return (await diskSpace(dir))?.free ?? null;
+}
+
 export async function systemInfo(workDir: string): Promise<AgentInfo> {
+  const disk = await diskSpace(workDir);
   return {
     hostname: os.hostname(),
     os: await osName(),
     arch: os.arch(),
     agentVersion: AGENT_VERSION,
-    diskFreeBytes: await freeBytes(workDir),
+    diskFreeBytes: disk?.free ?? null,
+    diskTotalBytes: disk?.total ?? null,
   };
 }

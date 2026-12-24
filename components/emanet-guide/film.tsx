@@ -152,7 +152,7 @@ export function GuideFilm() {
           lang={lang}
           dir={lang === "ckb" ? "rtl" : "ltr"}
           aria-label={t.settings.emanetVideoChapters}
-          className="no-scrollbar flex min-w-0 gap-2 overflow-x-auto @2xl:grid @2xl:grid-cols-2 @5xl:flex @5xl:flex-col @5xl:gap-1.5"
+          className="flex min-w-0 gap-2 overflow-x-auto @2xl:grid @2xl:grid-cols-2 @5xl:flex @5xl:flex-col @5xl:gap-1.5"
         >
           {film.chapters.map((chapter, index) => {
             const active = index === current;

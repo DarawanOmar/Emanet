@@ -18,14 +18,18 @@ export type AgentIdentity = { serverId: string; serverName: string; credentialId
 function cleanInfo(info: Partial<AgentInfo> | null | undefined, ip: string | null) {
   info ??= {};
   const text = (value: unknown, max: number) => (typeof value === "string" ? value.trim().slice(0, max) || null : null);
-  const free = Number(info.diskFreeBytes);
+  const bytes = (value: unknown) => {
+    const n = typeof value === "number" ? value : NaN;
+    return Number.isSafeInteger(Math.floor(n)) && n >= 0 ? BigInt(Math.floor(n)) : null;
+  };
   return {
     hostname: text(info.hostname, 191),
     os: text(info.os, 191),
     arch: text(info.arch, 32),
     agentVersion: text(info.agentVersion, 32),
     ipAddress: ip ? ip.slice(0, 64) : null,
-    diskFreeBytes: Number.isFinite(free) && free >= 0 ? BigInt(Math.floor(free)) : null,
+    diskFreeBytes: bytes(info.diskFreeBytes),
+    diskTotalBytes: bytes(info.diskTotalBytes),
   };
 }
 

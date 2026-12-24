@@ -8,7 +8,8 @@ import { useI18n } from "@/lib/i18n/client";
 import type { DayRuns } from "@/lib/server/overview";
 import { cx } from "@/components/ui";
 
-const HEIGHT = 148;
+/** Makes the card about as tall as the five next runs beside it. */
+const HEIGHT = 196;
 const MAX_BAR = 18;
 /** The surface-coloured gap between the two parts of a column. */
 const GAP = 2;
