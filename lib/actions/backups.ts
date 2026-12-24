@@ -4,7 +4,7 @@ import { done, fail, type ActionResult, type Failure } from "@/lib/action-types"
 import { owner, refreshAll } from "@/lib/actions/guard";
 import { audit } from "@/lib/server/audit";
 import { db } from "@/lib/server/db";
-import { applyRetention } from "@/lib/server/retention";
+import { applyRetention, releaseHold } from "@/lib/server/retention";
 import { checkPolicyBackups } from "@/lib/server/verify";
 
 /** Deletes a policy's expired backups now (the policy page's "Delete expired"). */
@@ -14,6 +14,7 @@ export async function deleteExpiredAction(
   const { actor, ip } = await owner();
   const result = await applyRetention(policyId);
   if (!result) return fail("notFound");
+  if (result.held) return fail("cleanHeld");
   if (result.deleted > 0 || result.failed > 0) {
     await audit({
       actor,
@@ -26,6 +27,18 @@ export async function deleteExpiredAction(
   refreshAll();
   const { deleted, freedBytes, failed, error } = result;
   return done({ deleted, freedBytes, failed, error });
+}
+
+/** A backup far smaller than usual is fine after all: expired backups may be deleted again. */
+export async function releaseHoldAction(policyId: string, heldAt: number): Promise<ActionResult> {
+  const { actor, ip } = await owner();
+  const at = new Date(heldAt);
+  if (Number.isNaN(at.getTime())) return fail("generic");
+  const name = await releaseHold(policyId, at);
+  if (name === null) return fail("notFound");
+  await audit({ actor, ip, action: "retention.release", target: { type: "policy", id: policyId, name } });
+  refreshAll();
+  return done();
 }
 
 /** Looks every backup of a policy up in storage now (the policy page's "Check storage"). */

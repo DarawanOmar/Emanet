@@ -53,6 +53,7 @@ export type Alert =
   | { kind: "policyFailed"; id: string; name: string; jobId: string; error: string | null }
   | { kind: "testFailed"; id: string; name: string; jobId: string }
   | { kind: "missing"; id: string; name: string; count: number }
+  | { kind: "cleanHeld"; id: string; name: string }
   | { kind: "copyMissing"; id: string; name: string; storage: string }
   | { kind: "policyStale"; id: string; name: string; since: Date | null };
 
@@ -74,6 +75,7 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
         id: true,
         name: true,
         paused: true,
+        cleanHoldAt: true,
         jobs: {
           where: { kind: "BACKUP", status: { in: ["SUCCEEDED", "FAILED"] } },
           orderBy: { finishedAt: "desc" },
@@ -137,6 +139,7 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
   for (const m of missing) {
     alerts.push({ kind: "missing", id: m.policyId, name: names.get(m.policyId) ?? "", count: m._count._all });
   }
+  for (const p of policies) if (p.cleanHoldAt) alerts.push({ kind: "cleanHeld", id: p.id, name: p.name });
   for (const p of late) alerts.push({ kind: "copyMissing", ...p });
   for (const p of overdue) alerts.push({ kind: "policyStale", id: p.id, name: p.name, since: p.lastBackupAt });
   return alerts;

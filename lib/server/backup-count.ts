@@ -6,6 +6,3 @@ export async function backupCounts(): Promise<Map<string, number>> {
     SELECT policyId, COUNT(DISTINCT COALESCE(jobId, id)) AS n FROM Artifact WHERE status = 'VERIFIED' GROUP BY policyId`;
   return new Map(rows.map((row) => [row.policyId, Number(row.n)]));
 }
-
-/** What the copies of one backup have in common: the run that made it. */
-export const backupKey = (row: { id: string; jobId: string | null }) => row.jobId ?? row.id;

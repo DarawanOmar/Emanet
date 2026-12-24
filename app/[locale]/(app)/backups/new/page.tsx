@@ -7,6 +7,7 @@ import { PolicyForm } from "@/components/policy-form";
 import { PageHeader, ScreenSkeleton } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
 import { getI18n } from "@/lib/i18n/server";
+import { TIER_DEFAULTS } from "@/lib/retention";
 import { policyChoices, type PolicyInput } from "@/lib/server/policies";
 import { getTimezone } from "@/lib/server/settings";
 
@@ -52,8 +53,9 @@ async function NewPolicy() {
     timezone,
     compressionLevel: 6,
     encrypt: true,
-    retentionMode: "DAYS",
+    retentionMode: "TIERED",
     retentionValue: 30,
+    ...TIER_DEFAULTS,
     autoClean: false,
     testEvery: "OFF",
     testDbUser: "",
@@ -71,6 +73,7 @@ async function NewPolicy() {
         hasTestDbPassword={false}
         servers={servers}
         storage={storage}
+        snapshot={null}
         timezones={Intl.supportedValuesOf("timeZone")}
       />
     </>

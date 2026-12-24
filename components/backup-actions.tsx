@@ -3,8 +3,8 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { ScanSearch, Trash2 } from "lucide-react";
-import { checkBackupsAction, deleteExpiredAction } from "@/lib/actions/backups";
+import { Check, ScanSearch, Trash2 } from "lucide-react";
+import { checkBackupsAction, deleteExpiredAction, releaseHoldAction } from "@/lib/actions/backups";
 import { formatBytes } from "@/lib/format";
 import { fmt, isolate } from "@/lib/i18n/config";
 import { useI18n } from "@/lib/i18n/client";
@@ -39,6 +39,43 @@ export function CheckStorageButton({ policyId }: { policyId: string }) {
       <ScanSearch aria-hidden className="size-4" />
       {t.backups.checkNow}
     </Button>
+  );
+}
+
+/** The owner looked at the backup that is far too small, and it's fine: deleting may go on. */
+export function ReleaseHoldButton({
+  policyId,
+  name,
+  heldAt,
+  count,
+  bytes,
+}: {
+  policyId: string;
+  name: string;
+  heldAt: number;
+  count: number;
+  bytes: number;
+}) {
+  const { t } = useI18n();
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+
+  return (
+    <>
+      <Button variant="soft" size="sm" onClick={() => setOpen(true)}>
+        <Check aria-hidden className="size-4" />
+        {t.backups.holdRelease}
+      </Button>
+      <ConfirmSheet
+        open={open}
+        onOpenChange={setOpen}
+        title={t.backups.holdReleaseTitle}
+        body={fmt(t.backups.holdReleaseBody, isolate({ name, n: count, size: formatBytes(bytes) }))}
+        confirmLabel={t.backups.holdRelease}
+        action={() => releaseHoldAction(policyId, heldAt)}
+        onDone={() => router.refresh()}
+      />
+    </>
   );
 }
 

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { RetentionMode, SourceType, StorageConnection, TestFrequency } from "@/lib/generated/prisma/client";
 import { checkSchedule, nextRuns, type Frequency } from "@/lib/schedule";
+import { TIER_DEFAULTS } from "@/lib/retention";
 import { nextTestAfter } from "@/lib/server/auto-test";
 import { backupCounts } from "@/lib/server/backup-count";
 import { MAX_STORAGES } from "@/lib/storages";
@@ -12,10 +13,11 @@ export const SOURCE_TYPES = ["MYSQL", "POSTGRES", "DIRECTORY"] as const satisfie
 /** The sources that are a database (host, port, user, password, name). */
 export const isDatabase = (type: SourceType) => type !== "DIRECTORY";
 export const DEFAULT_PORT: Record<Exclude<SourceType, "DIRECTORY">, number> = { MYSQL: 3306, POSTGRES: 5432 };
-export const RETENTION_MODES = ["DAYS", "COUNT", "LATEST"] as const satisfies readonly RetentionMode[];
+export const RETENTION_MODES = ["DAYS", "COUNT", "LATEST", "TIERED"] as const satisfies readonly RetentionMode[];
 export const TEST_FREQUENCIES = ["OFF", "WEEKLY", "MONTHLY"] as const satisfies readonly TestFrequency[];
 export const COMPRESSION_LEVELS = [1, 6, 9] as const;
 export const RETENTION_LIMITS = { DAYS: [1, 3650], COUNT: [1, 1000] } as const;
+const TIER_LIMITS = { keepDaily: [1, 366], keepWeekly: [0, 260], keepMonthly: [0, 120] } as const;
 
 /** What the policy form sends. Strings where the form has text fields. */
 export type PolicyInput = {
@@ -44,6 +46,10 @@ export type PolicyInput = {
   encrypt: boolean;
   retentionMode: RetentionMode;
   retentionValue: number;
+  /** TIERED only. */
+  keepDaily: number;
+  keepWeekly: number;
+  keepMonthly: number;
   autoClean: boolean;
   testEvery: TestFrequency;
   /** The account for test restores; empty: the one above. */
@@ -116,7 +122,15 @@ export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Inv
   }
   if (!RETENTION_MODES.includes(raw.retentionMode)) return { ok: false, error: "generic", field: "retentionMode" };
   let retentionValue = 1;
-  if (raw.retentionMode !== "LATEST") {
+  const tiers: Record<keyof typeof TIER_LIMITS, number> = { ...TIER_DEFAULTS };
+  for (const field of ["keepDaily", "keepWeekly", "keepMonthly"] as const) {
+    const [min, max] = TIER_LIMITS[field];
+    const value = Number(raw[field]);
+    if (Number.isInteger(value) && value >= min && value <= max) tiers[field] = value;
+    // Not shown under another rule, so nothing to correct there.
+    else if (raw.retentionMode === "TIERED") return { ok: false, error: "retentionInvalid", field };
+  }
+  if (raw.retentionMode === "DAYS" || raw.retentionMode === "COUNT") {
     const [min, max] = RETENTION_LIMITS[raw.retentionMode];
     retentionValue = Number(raw.retentionValue);
     if (!Number.isInteger(retentionValue) || retentionValue < min || retentionValue > max) {
@@ -144,6 +158,7 @@ export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Inv
       excludes,
       cron: schedule.cron,
       retentionValue,
+      ...tiers,
     },
   };
 }
@@ -184,6 +199,9 @@ function fields(data: Checked) {
     encrypt: data.encrypt,
     retentionMode: data.retentionMode,
     retentionValue: data.retentionValue,
+    keepDaily: data.keepDaily,
+    keepWeekly: data.keepWeekly,
+    keepMonthly: data.keepMonthly,
     autoClean: data.autoClean,
     testEvery: data.testEvery,
     testDbUser: data.testDbUser || null,
@@ -300,6 +318,9 @@ const policySelect = {
   passphraseEnc: true,
   retentionMode: true,
   retentionValue: true,
+  keepDaily: true,
+  keepWeekly: true,
+  keepMonthly: true,
   autoClean: true,
   testEvery: true,
   nextTestAt: true,

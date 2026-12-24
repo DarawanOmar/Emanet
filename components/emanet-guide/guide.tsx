@@ -724,12 +724,14 @@ export function EmanetGuide({ appUrl }: { appUrl: string }) {
           </Tile>
           <Tile title="Retention: deleting old backups">
             <p>
-              Each policy has a rule: keep backups for N days, keep the last N, or keep only the latest. The policy page
-              shows a preview of what the rule would delete. You can press{" "}
+              Each policy has a rule: keep some daily, weekly and monthly backups (7, 4 and 12 to start with), keep backups for
+              N days, keep the last N, or keep only the latest. While you edit the rule, the form shows which of your backups
+              stay and which go. You can press{" "}
               <b className="font-semibold text-ink">Delete expired</b>, or turn on auto-clean and the worker does it
               every 10 minutes.
             </p>
-            <p>It never deletes the newest verified backup, whatever the rule says, or a backup that a restore is reading.</p>
+            <p>It never deletes the newest verified backup, whatever the rule says, or a backup that a restore is reading. And
+              when a backup comes out far smaller than usual, nothing of that policy is deleted until you confirm it’s fine.</p>
           </Tile>
           <Tile title="Email alerts">
             <p>

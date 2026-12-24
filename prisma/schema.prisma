@@ -49,6 +49,8 @@ enum RetentionMode {
   COUNT
   /// Keep only the latest verified backup.
   LATEST
+  /// Keep the newest of each of the last `keepDaily` days, `keepWeekly` weeks and `keepMonthly` months.
+  TIERED
 }
 
 /// How often the newest backup is restored into a temporary place and checked.
@@ -346,8 +348,17 @@ model BackupPolicy {
 
   retentionMode    RetentionMode     @default(DAYS)
   retentionValue   Int               @default(30)
+  /// TIERED (lib/retention.ts).
+  keepDaily        Int               @default(7)
+  keepWeekly       Int               @default(4)
+  keepMonthly      Int               @default(12)
   /// Expired backups are deleted by the worker only while this is on.
   autoClean        Boolean           @default(false)
+  /// Set when a backup came out far smaller than usual (lib/server/size-check.ts):
+  /// nothing of this policy is deleted until the owner says that backup is fine.
+  cleanHoldAt      DateTime?
+  /// The run that made it.
+  cleanHoldJobId   String?
 
   /// Automatic test restores (lib/server/auto-test.ts).
   testEvery         TestFrequency @default(OFF)

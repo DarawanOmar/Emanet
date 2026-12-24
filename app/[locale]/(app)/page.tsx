@@ -13,6 +13,7 @@ import {
   HardDrive,
   MailX,
   Server,
+  ShieldAlert,
   TriangleAlert,
   X,
   type LucideIcon,
@@ -189,6 +190,7 @@ const ALERT_ICON: Record<Alert["kind"], LucideIcon> = {
   policyFailed: X,
   testFailed: FlaskConical,
   missing: FileWarning,
+  cleanHeld: ShieldAlert,
   copyMissing: Copy,
   policyStale: Clock,
 };
@@ -202,6 +204,7 @@ const ALERT_TONE: Record<Alert["kind"], "neg" | "warn"> = {
   policyFailed: "neg",
   testFailed: "neg",
   missing: "neg",
+  cleanHeld: "warn",
   copyMissing: "warn",
   policyStale: "warn",
 };
@@ -225,6 +228,8 @@ function alertText(t: Dict, alert: Alert, timezone: string) {
       return fmt(a.testFailed, { name: alert.name });
     case "missing":
       return fmt(alert.count === 1 ? a.missingOne : a.missing, { name: alert.name, n: alert.count });
+    case "cleanHeld":
+      return fmt(a.cleanHeld, { name: alert.name });
     case "copyMissing":
       return fmt(a.copyMissing, { name: alert.name, storage: alert.storage });
     case "policyStale":

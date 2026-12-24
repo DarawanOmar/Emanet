@@ -45,7 +45,8 @@ export function sizeChange(size: number, previous: number[]): SizeChange | null 
 
 /**
  * Compares a finished backup with the earlier ones of the same source, and
- * says so in its log and an alert when its size is unusual. Deleted backups
+ * says so in its log and an alert when its size is unusual. A far smaller one
+ * also puts the policy's deletes on hold. Deleted backups
  * count too, so it works when a policy keeps only the latest. Never throws:
  * the backup itself is fine either way.
  */
@@ -78,12 +79,18 @@ export async function checkBackupSize(jobId: string) {
     const size = Number(made.size);
     const found = sizeChange(size, [...previous.values()]);
     if (!found) return;
+    // First of all: from here on nothing older is deleted (retention.ts).
+    if (found.change === "SHRANK") {
+      await db.backupPolicy.update({ where: { id: made.policyId }, data: { cleanHoldAt: new Date(), cleanHoldJobId: jobId } });
+    }
     await db.jobEvent.create({
       data: {
         jobId,
         level: "WARN",
         stage: "VERIFY",
-        message: `Unusual size: ${formatBytes(size)}. The backups before it were around ${formatBytes(found.usual)}.`,
+        message: `Unusual size: ${formatBytes(size)}. The backups before it were around ${formatBytes(found.usual)}.${
+          found.change === "SHRANK" ? " No older backup of this policy is deleted until you confirm this one is fine." : ""
+        }`,
       },
     });
     await notify("BACKUP_SIZE", {

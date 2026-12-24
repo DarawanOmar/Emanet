@@ -8,6 +8,7 @@ import { PageHeader, ScreenSkeleton } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
 import { getI18n } from "@/lib/i18n/server";
 import { getPolicy, policyChoices, type PolicyInput } from "@/lib/server/policies";
+import { retentionSnapshot } from "@/lib/server/retention";
 
 export async function generateMetadata(): Promise<Metadata> {
   const { t } = await getI18n();
@@ -28,7 +29,7 @@ async function EditPolicy({ params }: Pick<PageProps<"/[locale]/backups/[policyI
   const { locale, t } = await getI18n();
   await requireUser(locale);
   const { policyId } = await params;
-  const [policy, { servers, storage }] = await Promise.all([getPolicy(policyId), policyChoices()]);
+  const [policy, { servers, storage }, snapshot] = await Promise.all([getPolicy(policyId), policyChoices(), retentionSnapshot(policyId)]);
   if (!policy) notFound();
 
   const timezones = Intl.supportedValuesOf("timeZone");
@@ -55,6 +56,9 @@ async function EditPolicy({ params }: Pick<PageProps<"/[locale]/backups/[policyI
     encrypt: policy.encrypt,
     retentionMode: policy.retentionMode,
     retentionValue: policy.retentionValue,
+    keepDaily: policy.keepDaily,
+    keepWeekly: policy.keepWeekly,
+    keepMonthly: policy.keepMonthly,
     autoClean: policy.autoClean,
     testEvery: policy.testEvery,
     testDbUser: policy.testDbUser ?? "",
@@ -75,6 +79,7 @@ async function EditPolicy({ params }: Pick<PageProps<"/[locale]/backups/[policyI
         hasTestDbPassword={policy.hasTestDbPassword}
         servers={servers}
         storage={storage}
+        snapshot={snapshot}
         // Keep a zone the runtime no longer lists (renamed zones) selectable.
         timezones={timezones.includes(policy.timezone) ? timezones : [policy.timezone, ...timezones]}
       />

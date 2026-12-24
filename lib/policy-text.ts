@@ -1,6 +1,7 @@
-import type { RetentionMode, ScheduleFrequency } from "@/lib/generated/prisma/enums";
+import type { ScheduleFrequency } from "@/lib/generated/prisma/enums";
 import { fmt } from "@/lib/i18n/config";
 import type { Dict } from "@/lib/i18n/dictionaries/en";
+import type { RetentionRule } from "@/lib/retention";
 
 /** "Every Monday at 02:00", "Cron 30 3 * * 1-5"… */
 export function scheduleText(
@@ -19,8 +20,9 @@ export function scheduleText(
   }
 }
 
-export function retentionText(t: Dict, p: { retentionMode: RetentionMode; retentionValue: number }) {
+export function retentionText(t: Dict, p: Omit<RetentionRule, "timezone">) {
   if (p.retentionMode === "DAYS") return fmt(t.backups.keepDays, { n: p.retentionValue });
   if (p.retentionMode === "COUNT") return fmt(t.backups.keepCount, { n: p.retentionValue });
+  if (p.retentionMode === "TIERED") return fmt(t.backups.keepTiered, { daily: p.keepDaily, weekly: p.keepWeekly, monthly: p.keepMonthly });
   return t.backups.keepLatest;
 }

@@ -12,9 +12,11 @@ import { fmt } from "@/lib/i18n/config";
 import { useI18n } from "@/lib/i18n/client";
 import { cronFor, nextRuns, type Frequency } from "@/lib/schedule";
 import type { PolicyInput } from "@/lib/server/policies";
+import type { RetentionSnapshot } from "@/lib/server/retention";
 import { errorText, haptic, run } from "@/components/app-events";
 import { Field } from "@/components/field";
 import { CodeBlock, Segmented, SelectField, SwitchRow, TextAreaField, useMounted } from "@/components/form";
+import { RetentionPreview } from "@/components/retention-preview";
 import { Sheet } from "@/components/sheet";
 import { Button, Card } from "@/components/ui";
 
@@ -22,7 +24,7 @@ const FREQUENCIES: Frequency[] = ["DAILY", "WEEKLY", "MONTHLY", "CUSTOM"];
 const SOURCES: SourceType[] = ["MYSQL", "POSTGRES", "DIRECTORY"];
 /** Each database's usual port: switching between them swaps an untouched port. */
 const PORTS: Record<Exclude<SourceType, "DIRECTORY">, string> = { MYSQL: "3306", POSTGRES: "5432" };
-const RETENTION: RetentionMode[] = ["DAYS", "COUNT", "LATEST"];
+const RETENTION: RetentionMode[] = ["TIERED", "DAYS", "COUNT", "LATEST"];
 const TESTS: TestFrequency[] = ["OFF", "WEEKLY", "MONTHLY"];
 /** Makes an account that can only touch the temporary databases. */
 const TEST_ACCOUNT: Record<Exclude<SourceType, "DIRECTORY">, string> = {
@@ -50,6 +52,7 @@ export function PolicyForm({
   servers,
   storage,
   timezones,
+  snapshot,
 }: {
   /** null: a new policy. */
   policyId: string | null;
@@ -60,6 +63,8 @@ export function PolicyForm({
   servers: Array<{ id: string; name: string }>;
   storage: Array<{ id: string; name: string; bucket: string }>;
   timezones: string[];
+  /** The backups there are now, to preview the keep rule on; null for a new policy. */
+  snapshot: RetentionSnapshot | null;
 }) {
   const { locale, t } = useI18n();
   const router = useRouter();
@@ -79,6 +84,13 @@ export function PolicyForm({
     const cron = cronFor(values);
     return cron ? nextRuns(cron, values.timezone, 3) : [];
   }, [mounted, values]);
+
+  const { retentionMode, retentionValue, keepDaily, keepWeekly, keepMonthly, timezone, storageId, extraStorageIds } = values;
+  const rule = useMemo(
+    () => ({ retentionMode, retentionValue, keepDaily, keepWeekly, keepMonthly, timezone }),
+    [retentionMode, retentionValue, keepDaily, keepWeekly, keepMonthly, timezone],
+  );
+  const storageIds = useMemo(() => [storageId, ...extraStorageIds], [storageId, extraStorageIds]);
 
   const save = async () => {
     setPending(true);
@@ -262,6 +274,62 @@ export function PolicyForm({
             />
           ))}
         </Section>
+
+        <Section title={t.backups.sectionProtect}>
+          <Segmented
+            label={t.backups.compression}
+            value={String(values.compressionLevel) as (typeof LEVELS)[number]}
+            options={LEVELS.map((level) => ({ value: level, label: t.backups.compressionLevels[level] }))}
+            onChange={(level) => set("compressionLevel", Number(level))}
+          />
+          <SwitchRow
+            label={t.backups.encrypt}
+            hint={hasPassphrase ? `${t.backups.encryptHint} ${t.backups.encryptKept}` : t.backups.encryptHint}
+            checked={values.encrypt}
+            onChange={(checked) => set("encrypt", checked)}
+          />
+        </Section>
+
+        <Section title={t.backups.testTitle}>
+          <Segmented
+            label={t.backups.testHow}
+            value={values.testEvery}
+            options={TESTS.map((every) => ({ value: every, label: t.backups.testEvery[every] }))}
+            onChange={(every) => set("testEvery", every)}
+          />
+          <p className="px-1 text-sm text-ink-3">{t.backups.testHint}</p>
+          {database && values.testEvery !== "OFF" && (
+            <>
+              <Field
+                label={t.backups.testDbUser}
+                ltr
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                hint={t.backups.testDbUserHint}
+                value={values.testDbUser}
+                onChange={(e) => set("testDbUser", e.target.value)}
+                error={errorFor("testDbUser")}
+              />
+              {values.testDbUser.trim() !== "" && (
+                <Field
+                  label={t.backups.dbPassword}
+                  type="password"
+                  ltr
+                  autoComplete="new-password"
+                  hint={hasTestDbPassword && values.testDbUser.trim() === initial.testDbUser ? t.backups.dbPasswordKeep : undefined}
+                  value={values.testDbPassword}
+                  onChange={(e) => set("testDbPassword", e.target.value)}
+                  error={errorFor("testDbPassword")}
+                />
+              )}
+              <div>
+                <p className="mb-1.5 px-1 text-sm text-ink-3">{t.backups.testAccountHow}</p>
+                <CodeBlock value={TEST_ACCOUNT[database]} label={t.backups.testAccountHow} multiline />
+              </div>
+            </>
+          )}
+        </Section>
       </div>
 
       <div className="space-y-5">
@@ -334,21 +402,6 @@ export function PolicyForm({
           </div>
         </Section>
 
-        <Section title={t.backups.sectionProtect}>
-          <Segmented
-            label={t.backups.compression}
-            value={String(values.compressionLevel) as (typeof LEVELS)[number]}
-            options={LEVELS.map((level) => ({ value: level, label: t.backups.compressionLevels[level] }))}
-            onChange={(level) => set("compressionLevel", Number(level))}
-          />
-          <SwitchRow
-            label={t.backups.encrypt}
-            hint={hasPassphrase ? `${t.backups.encryptHint} ${t.backups.encryptKept}` : t.backups.encryptHint}
-            checked={values.encrypt}
-            onChange={(checked) => set("encrypt", checked)}
-          />
-        </Section>
-
         <Section title={t.backups.sectionKeep}>
           <Segmented
             label={t.backups.retentionMode}
@@ -361,7 +414,25 @@ export function PolicyForm({
               if (mode === "COUNT" && values.retentionMode !== "COUNT") set("retentionValue", 7);
             }}
           />
-          {values.retentionMode !== "LATEST" && (
+          {values.retentionMode === "TIERED" && (
+            <div>
+              <div className="grid grid-cols-3 gap-3">
+                {(["keepDaily", "keepWeekly", "keepMonthly"] as const).map((field) => (
+                  <Field
+                    key={field}
+                    label={t.backups[field]}
+                    ltr
+                    inputMode="numeric"
+                    value={String(values[field])}
+                    onChange={(e) => set(field, Number(e.target.value.replace(/\D/g, "") || 0))}
+                    error={errorFor(field)}
+                  />
+                ))}
+              </div>
+              <p className="mt-2 px-1 text-sm text-ink-3">{t.backups.tieredHint}</p>
+            </div>
+          )}
+          {(values.retentionMode === "DAYS" || values.retentionMode === "COUNT") && (
             <Field
               label={values.retentionMode === "DAYS" ? t.backups.retentionDays : t.backups.retentionCount}
               ltr
@@ -377,47 +448,7 @@ export function PolicyForm({
             checked={values.autoClean}
             onChange={(checked) => set("autoClean", checked)}
           />
-        </Section>
-
-        <Section title={t.backups.testTitle}>
-          <Segmented
-            label={t.backups.testHow}
-            value={values.testEvery}
-            options={TESTS.map((every) => ({ value: every, label: t.backups.testEvery[every] }))}
-            onChange={(every) => set("testEvery", every)}
-          />
-          <p className="px-1 text-sm text-ink-3">{t.backups.testHint}</p>
-          {database && values.testEvery !== "OFF" && (
-            <>
-              <Field
-                label={t.backups.testDbUser}
-                ltr
-                autoCapitalize="none"
-                autoComplete="off"
-                spellCheck={false}
-                hint={t.backups.testDbUserHint}
-                value={values.testDbUser}
-                onChange={(e) => set("testDbUser", e.target.value)}
-                error={errorFor("testDbUser")}
-              />
-              {values.testDbUser.trim() !== "" && (
-                <Field
-                  label={t.backups.dbPassword}
-                  type="password"
-                  ltr
-                  autoComplete="new-password"
-                  hint={hasTestDbPassword && values.testDbUser.trim() === initial.testDbUser ? t.backups.dbPasswordKeep : undefined}
-                  value={values.testDbPassword}
-                  onChange={(e) => set("testDbPassword", e.target.value)}
-                  error={errorFor("testDbPassword")}
-                />
-              )}
-              <div>
-                <p className="mb-1.5 px-1 text-sm text-ink-3">{t.backups.testAccountHow}</p>
-                <CodeBlock value={TEST_ACCOUNT[database]} label={t.backups.testAccountHow} multiline />
-              </div>
-            </>
-          )}
+          {snapshot && <RetentionPreview rule={rule} storageIds={storageIds} autoClean={values.autoClean} snapshot={snapshot} />}
         </Section>
 
         {error && !error.field && (

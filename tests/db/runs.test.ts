@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import type { Prisma } from "../../lib/generated/prisma/client";
+import { previewRule } from "../../lib/retention";
 import { startFakeChat } from "../fake-chat";
 import { startFakeDrive } from "../fake-drive";
 import { startFakeS3 } from "../fake-s3";
@@ -674,7 +675,7 @@ test("the policy form: test restores and their account", { skip }, async () => {
   const input = {
     name: "Shop", serverId, storageId, extraStorageIds: [], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
     frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
-    retentionMode: "DAYS" as const, retentionValue: 30, autoClean: false, testEvery: "WEEKLY" as const, testDbUser: "tester", testDbPassword: "pw",
+    retentionMode: "DAYS" as const, retentionValue: 30, keepDaily: 7, keepWeekly: 4, keepMonthly: 12, autoClean: false, testEvery: "WEEKLY" as const, testDbUser: "tester", testDbPassword: "pw",
   };
   const save = async (id: string | null, change: Partial<Parameters<App["checkPolicy"]>[0]> = {}) => {
     const checked = app.checkPolicy({ ...input, ...change });
@@ -782,6 +783,79 @@ test("a backup much smaller than the ones before it is reported, once", { skip }
   await app.db.backupPolicy.update({ where: { id }, data: { dbName: "blog" } });
   const other = await backup(id);
   assert.equal((await alertsOf("BACKUP_SIZE")).some((row) => (row.data as { jobId: string }).jobId === other.jobId), false);
+});
+
+test("after a far smaller backup nothing is deleted until the owner says it is fine", { skip }, async () => {
+  const { id } = await policy({ retentionMode: "LATEST", autoClean: true });
+  const good: string[] = [];
+  for (let n = 0; n < 3; n++) {
+    const { id: artifactId, jobId } = await backup(id);
+    good.push(artifactId);
+    await app.db.artifact.updateMany({ where: { jobId }, data: { size: BigInt(50 * MiB), createdAt: new Date(Date.now() - (5 - n) * HOUR), verifiedAt: new Date(Date.now() - (5 - n) * HOUR) } });
+  }
+  const standing = async () => (await app.db.artifact.findMany({ where: { policyId: id, status: "VERIFIED" }, orderBy: { createdAt: "asc" } })).map((row) => row.id);
+
+  // Verified, but its size not looked at yet: auto-clean works as if it weren't there.
+  const small = await backup(id);
+  const holding = await app.db.backupPolicy.findUniqueOrThrow({ where: { id } });
+  assert.equal(holding.cleanHoldJobId, small.jobId);
+  await app.db.backupPolicy.update({ where: { id }, data: { cleanHoldAt: null } });
+  await app.autoCleanAll();
+  assert.deepEqual(await standing(), [good[2], small.id], "the last good one is still there");
+
+  // On hold: neither auto-clean nor the button deletes, however long it takes.
+  await app.db.backupPolicy.update({ where: { id }, data: { cleanHoldAt: holding.cleanHoldAt } });
+  await app.autoCleanAll(new Date(Date.now() + 30 * 24 * HOUR));
+  const refusedClean = await app.applyRetention(id);
+  assert.deepEqual([refusedClean?.held, refusedClean?.deleted], [true, 0]);
+  assert.deepEqual(await standing(), [good[2], small.id]);
+  const stored = await app.storedBackups(id);
+  assert.deepEqual([stored?.hold?.jobId, stored?.expiredCount], [small.jobId, 1]);
+  assert.ok((await app.getAlerts()).some((alert) => alert.kind === "cleanHeld" && alert.id === id));
+  assert.equal((await app.retentionSnapshot(id)).held, true);
+
+  // An answer about an earlier backup doesn't lift this hold.
+  await app.releaseHold(id, new Date(holding.cleanHoldAt!.getTime() - 1));
+  assert.equal((await app.applyRetention(id))?.held, true);
+  assert.equal(await app.releaseHold(id, holding.cleanHoldAt!), "Shop");
+  assert.equal((await app.applyRetention(id))?.deleted, 1);
+  assert.deepEqual(await standing(), [small.id]);
+  assert.equal((await app.storedBackups(id))?.hold, null);
+});
+
+test("daily, weekly and monthly: saved, previewed and deleted alike", { skip }, async () => {
+  const { id } = await policy({ retentionMode: "TIERED", keepDaily: 2, keepWeekly: 2, keepMonthly: 2 });
+  const days = ["2026-10-30", "2026-10-31", "2026-11-29", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15"];
+  for (const day of days) {
+    const made = await backup(id);
+    await app.db.artifact.update({ where: { id: made.id }, data: { createdAt: new Date(`${day}T02:00:00Z`) } });
+  }
+  const { copies, now } = await app.retentionSnapshot(id);
+  const saved = await app.db.backupPolicy.findUniqueOrThrow({ where: { id } });
+  const day = (date: Date) => date.toISOString().slice(0, 10);
+  const stay = previewRule(saved, [storageId], copies, now).items.filter((item) => !item.goes).map((item) => day(item.createdAt)).sort();
+  assert.deepEqual(stay, ["2026-11-29", "2026-12-13", "2026-12-14", "2026-12-15"]);
+  assert.equal((await app.storedBackups(id))?.expiredCount, 3);
+  const before = s3.objects.size;
+  assert.equal((await app.applyRetention(id))?.deleted, 3);
+  assert.equal(s3.objects.size, before - 3, "gone from storage too");
+  const left = await app.db.artifact.findMany({ where: { policyId: id, status: "VERIFIED" }, orderBy: { createdAt: "asc" } });
+  assert.deepEqual(left.map((row) => day(row.createdAt)), stay);
+
+  const input = {
+    name: "Shop", serverId, storageId, extraStorageIds: [], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
+    frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
+    retentionMode: "TIERED" as const, retentionValue: 30, keepDaily: 5, keepWeekly: 0, keepMonthly: 24, autoClean: false, testEvery: "OFF" as const, testDbUser: "", testDbPassword: "",
+  };
+  const ok = app.checkPolicy(input);
+  assert.ok(ok.ok);
+  await app.updatePolicy(id, ok.data);
+  const { keepDaily, keepWeekly, keepMonthly } = (await app.getPolicy(id))!;
+  assert.deepEqual([keepDaily, keepWeekly, keepMonthly], [5, 0, 24]);
+  const none = app.checkPolicy({ ...input, keepDaily: 0 });
+  assert.deepEqual(none, { ok: false, error: "retentionInvalid", field: "keepDaily" });
+  const other = app.checkPolicy({ ...input, retentionMode: "DAYS", keepDaily: 0 });
+  assert.ok(other.ok && other.data.keepDaily === 7, "not shown under another rule, so never an error there");
 });
 
 test("an almost full disk is reported once, and again after there was room", { skip }, async () => {
@@ -1049,7 +1123,7 @@ test("two storages: the form refuses the same place twice, and an old agent fill
   const input = {
     name: "Shop", serverId, storageId, extraStorageIds: [same.id], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
     frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
-    retentionMode: "DAYS" as const, retentionValue: 30, autoClean: false, testEvery: "OFF" as const, testDbUser: "", testDbPassword: "",
+    retentionMode: "DAYS" as const, retentionValue: 30, keepDaily: 7, keepWeekly: 4, keepMonthly: 12, autoClean: false, testEvery: "OFF" as const, testDbUser: "", testDbPassword: "",
   };
   assert.deepEqual(app.checkPolicy({ ...input, extraStorageIds: [second, storageId] }), { ok: false, error: "sameStorage", field: "extraStorageIds.1" });
   const checked = app.checkPolicy(input);

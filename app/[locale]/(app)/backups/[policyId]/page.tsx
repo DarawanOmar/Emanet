@@ -4,7 +4,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Check, X } from "lucide-react";
 import { AutoRefresh } from "@/components/app-events";
-import { CheckStorageButton, DeleteExpiredButton } from "@/components/backup-actions";
+import { CheckStorageButton, DeleteExpiredButton, ReleaseHoldButton } from "@/components/backup-actions";
 import { BackLink } from "@/components/back-link";
 import { JobItem, JobList } from "@/components/jobs";
 import { Column, Empty, Facts, Panel, Pill, RowLink } from "@/components/parts";
@@ -248,7 +248,31 @@ function StoredPanel({
               : t.backups.notCheckedYet}
           </p>
 
-          {stored.expiredCount > 0 && (
+          {stored.hold && (
+            <div className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-warn-soft px-4 py-3">
+              <div className="min-w-0 flex-1 basis-64">
+                <p className="font-semibold">{t.backups.holdTitle}</p>
+                <p className="text-sm text-ink-2">{t.backups.holdBody}</p>
+                {stored.hold.jobId && (
+                  <Link
+                    href={`/${locale}/history/${stored.hold.jobId}`}
+                    className="mt-1 inline-block text-sm font-semibold underline decoration-gold decoration-2 underline-offset-4"
+                  >
+                    {t.backups.holdOpen}
+                  </Link>
+                )}
+              </div>
+              <ReleaseHoldButton
+                policyId={policy.id}
+                name={policy.name}
+                heldAt={stored.hold.at.getTime()}
+                count={stored.expiredCount}
+                bytes={stored.expiredBytes}
+              />
+            </div>
+          )}
+
+          {stored.expiredCount > 0 && !stored.hold && (
             <div className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-warn-soft px-4 py-3">
               <div className="min-w-0 flex-1">
                 <p className="font-semibold">

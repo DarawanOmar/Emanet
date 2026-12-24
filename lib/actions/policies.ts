@@ -43,7 +43,10 @@ export async function savePolicyAction(
       encrypt: checked.data.encrypt,
       storages: checked.data.extraStorageIds.length + 1,
       testRestores: checked.data.testEvery,
-      retention: `${checked.data.retentionMode}:${checked.data.retentionValue}`,
+      retention:
+        checked.data.retentionMode === "TIERED"
+          ? `TIERED:${checked.data.keepDaily}/${checked.data.keepWeekly}/${checked.data.keepMonthly}`
+          : `${checked.data.retentionMode}:${checked.data.retentionValue}`,
     },
   });
   refreshAll();
