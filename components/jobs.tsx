@@ -4,7 +4,7 @@ import type { JobKind, JobStage, JobStatus } from "@/lib/generated/prisma/enums"
 import { formatBytes, formatClock, formatDateTime, formatDuration, formatRelative, isFuture } from "@/lib/format";
 import { fmt } from "@/lib/i18n/config";
 import type { Dict } from "@/lib/i18n/dictionaries/en";
-import type { JobDetail, JobRow } from "@/lib/server/jobs";
+import type { Batch, JobDetail, JobRow } from "@/lib/server/jobs";
 import { Pill, RowLink } from "@/components/parts";
 import { JobStatusPill } from "@/components/status";
 import { cx } from "@/components/ui";
@@ -54,7 +54,7 @@ export function JobProgress({
   job,
 }: {
   t: Dict;
-  job: Pick<JobRow, "kind" | "status" | "stage" | "bytesDone" | "bytesTotal" | "runAfter">;
+  job: Pick<JobRow, "kind" | "status" | "stage" | "bytesDone" | "bytesTotal" | "runAfter" | "batch">;
 }) {
   if (job.status === "QUEUED") {
     const later = isFuture(job.runAfter);
@@ -65,10 +65,11 @@ export function JobProgress({
     );
   }
   if (job.status !== "RUNNING") return null;
-  const share = job.bytesTotal ? Math.min(1, job.bytesDone / job.bytesTotal) : null;
-  const label = job.stage ? stageName(t, job.kind, job.stage) : t.jobs.status.RUNNING;
-  const amount =
-    share !== null
+  const share = job.batch ? job.batch.done / Math.max(1, job.batch.total) : job.bytesTotal ? Math.min(1, job.bytesDone / job.bytesTotal) : null;
+  const label = job.batch ? t.jobs.databases : job.kind === "LIST" ? t.jobs.listing : job.stage ? stageName(t, job.kind, job.stage) : t.jobs.status.RUNNING;
+  const amount = job.batch
+    ? fmt(t.jobs.databasesDone, { done: job.batch.done, total: job.batch.total })
+    : share !== null
       ? fmt(t.jobs.progress, { done: formatBytes(job.bytesDone), total: formatBytes(job.bytesTotal ?? 0) })
       : job.bytesDone > 0
         ? fmt(t.jobs.soFar, { size: formatBytes(job.bytesDone) })
@@ -126,8 +127,10 @@ export function JobItem({
             <span className="min-w-0 truncate font-semibold">
               {title === "policy" ? job.policy.name : formatDateTime(t, when, timezone)}
             </span>
+            {job.database !== null && <bdi className="code text-sm text-ink-2">{job.database}</bdi>}
             <JobStatusPill t={t} status={job.status} stopping={job.cancelRequested} />
             {job.kind === "COPY" && <Pill tone="brand">{t.jobs.kindCopy}</Pill>}
+            {job.batch && <Pill>{fmt(t.jobs.databasesCount, { n: job.batch.total })}</Pill>}
             {job.kind === "RESTORE" && (
               <Pill tone="brand">
                 {t.jobs.kindRestore}
@@ -140,6 +143,7 @@ export function JobItem({
             {title === "time" && <span>{job.server.name}</span>}
             <span>{t.jobs.triggers[job.trigger]}</span>
             {job.artifact && job.status === "SUCCEEDED" && <span className="num">{formatBytes(job.artifact.size)}</span>}
+            {job.batch && job.batch.bytes > 0 && job.status !== "RUNNING" && <span className="num">{formatBytes(job.batch.bytes)}</span>}
             {duration !== null && <span>{fmt(t.jobs.took, { time: formatDuration(t, duration) })}</span>}
           </p>
           {(job.status === "RUNNING" || job.status === "QUEUED") && (
@@ -147,10 +151,28 @@ export function JobItem({
               <JobProgress t={t} job={job} />
             </div>
           )}
-          {job.status === "FAILED" && job.error && <p className="mt-1 line-clamp-2 text-sm text-neg">{job.error}</p>}
+          {job.status === "FAILED" && job.error && <p dir="auto" className="rtl:text-right mt-1 line-clamp-2 text-sm text-neg">{job.error}</p>}
         </div>
       </div>
     </RowLink>
+  );
+}
+
+/** The databases of a run that backs up all of them: each leads to its own run. */
+export function BatchList({ t, locale, batch }: { t: Dict; locale: string; batch: Batch }) {
+  return (
+    <ul className="-mx-3 max-h-[36rem] overflow-y-auto">
+      {batch.items.map((item) => (
+        <RowLink key={item.id} href={`/${locale}/history/${item.id}`}>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <bdi className="code min-w-0 font-semibold break-all">{item.database}</bdi>
+            <JobStatusPill t={t} status={item.status} />
+            {item.size !== null && <span className="num text-sm text-ink-3">{formatBytes(item.size)}</span>}
+          </div>
+          {item.status === "FAILED" && item.error && <p dir="auto" className="rtl:text-right mt-1 line-clamp-2 text-sm text-neg">{item.error}</p>}
+        </RowLink>
+      ))}
+    </ul>
   );
 }
 

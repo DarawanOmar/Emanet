@@ -35,9 +35,11 @@ const one = (value: string | string[] | undefined) => (typeof value === "string"
 async function RestoreCenter({ searchParams }: Pick<PageProps<"/[locale]/restore">, "searchParams">) {
   const { locale, t } = await getI18n();
   await requireUser(locale);
-  const policyId = one((await searchParams).policy);
+  const query = await searchParams;
+  const policyId = one(query.policy);
+  const database = policyId ? one(query.database) : undefined;
   const [policies, recent, timezone] = await Promise.all([
-    restorePoints({ policyId, perPolicy: policyId ? 500 : 5 }),
+    restorePoints({ policyId, database, perPolicy: policyId ? 500 : 5 }),
     listJobs({ filter: "restores", take: 5 }),
     getTimezone(),
   ]);
@@ -63,10 +65,11 @@ async function RestoreCenter({ searchParams }: Pick<PageProps<"/[locale]/restore
       <div className="animate-rise space-y-5">
         {policyId && policies[0] && (
           <Link
-            href={base}
+            href={database === undefined ? base : `${base}?policy=${policyId}`}
             className="press inline-flex min-h-10 items-center gap-1.5 rounded-full bg-surface-2 ps-4 pe-3 text-sm font-semibold"
           >
             {policies[0].name}
+            {database !== undefined && <bdi className="code">{database}</bdi>}
             <X aria-label={t.common.close} className="size-4 text-ink-3" />
           </Link>
         )}
@@ -91,7 +94,11 @@ async function RestoreCenter({ searchParams }: Pick<PageProps<"/[locale]/restore
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           {policies.map((policy) => {
             const Icon = policy.sourceType === "DIRECTORY" ? FolderArchive : DatabaseBackup;
-            const more = policy.count - policy.artifacts.length;
+            /** All databases in one policy: first which one, then its backups. */
+            const databases = database === undefined ? policy.databases : [];
+            const listed = policyId ? databases : databases.slice(0, 8);
+            const total = databases.length > 0 ? databases.length : policy.count;
+            const more = databases.length > 0 ? databases.length - listed.length : policy.count - policy.artifacts.length;
             return (
               <Panel
                 key={policy.id}
@@ -99,7 +106,7 @@ async function RestoreCenter({ searchParams }: Pick<PageProps<"/[locale]/restore
                 action={
                   more > 0 ? (
                     <Link href={`${base}?policy=${policy.id}`} className={linkClass}>
-                      {fmt(t.restore.showAll, { n: policy.count })}
+                      {fmt(t.restore.showAll, { n: total })}
                     </Link>
                   ) : undefined
                 }
@@ -108,10 +115,24 @@ async function RestoreCenter({ searchParams }: Pick<PageProps<"/[locale]/restore
                   <Icon aria-hidden className="size-4 shrink-0" strokeWidth={1.75} />
                   <span className="truncate">
                     {policy.server.name} ·{" "}
-                    <bdi className="code">{policy.sourceType === "DIRECTORY" ? policy.sourcePath : policy.dbName}</bdi>
+                    {databases.length > 0 && !policy.dbName ? (
+                      t.backups.allDatabases
+                    ) : (
+                      <bdi className="code">{policy.sourceType === "DIRECTORY" ? policy.sourcePath : (database ?? policy.dbName)}</bdi>
+                    )}
                   </span>
                 </p>
                 <ul className="-mx-3">
+                  {listed.map((newest) => (
+                    <RowLink key={newest.id} href={`${base}?policy=${policy.id}&database=${encodeURIComponent(newest.database)}`}>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <bdi className="code min-w-0 font-semibold break-all">{newest.database}</bdi>
+                        <span className="text-sm text-ink-3">{formatDateTime(t, newest.createdAt, timezone)}</span>
+                        <span className="num text-sm text-ink-3">{formatBytes(newest.size)}</span>
+                        <span className="text-sm text-ink-3">{fmt(t.backups.backupsStored, { n: newest.count })}</span>
+                      </div>
+                    </RowLink>
+                  ))}
                   {policy.artifacts.map((point, index) => (
                     <RowLink key={point.id} href={`${base}/${point.id}`}>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">

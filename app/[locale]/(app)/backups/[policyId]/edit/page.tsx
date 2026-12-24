@@ -44,6 +44,8 @@ async function EditPolicy({ params }: Pick<PageProps<"/[locale]/backups/[policyI
     dbUser: policy.dbUser ?? "",
     dbPassword: "",
     dbName: policy.dbName ?? "",
+    allDatabases: policy.allDatabases,
+    dbExcludes: policy.dbExcludes.join("\n"),
     sourcePath: policy.sourcePath ?? "",
     excludes: policy.excludes.join("\n"),
     frequency: policy.frequency,

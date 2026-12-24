@@ -1,5 +1,7 @@
 import { backupCounts } from "@/lib/server/backup-count";
 import { lateCopies } from "@/lib/server/copies";
+import { effectiveStatus, excludesOf, withStatus } from "@/lib/server/batches";
+import { isExcluded, withDatabases } from "@/lib/databases";
 import { db } from "@/lib/server/db";
 import { overduePolicies } from "@/lib/server/overdue";
 import { getWorkerSeenAt } from "@/lib/server/settings";
@@ -26,8 +28,8 @@ export async function getOverview() {
       db.storageConnection.count(),
       db.backupPolicy.count(),
       db.backupPolicy.count({ where: { paused: true } }),
-      db.job.count({ where: { createdAt: { gte: dayAgo } } }),
-      db.job.count({ where: { createdAt: { gte: dayAgo }, status: "FAILED" } }),
+      db.job.count({ where: { createdAt: { gte: dayAgo }, parentId: null } }),
+      db.job.count({ where: { createdAt: { gte: dayAgo }, ...withStatus(["FAILED"]) } }),
       db.artifact.aggregate({
         where: { status: "VERIFIED" },
         _sum: { size: true },
@@ -54,6 +56,7 @@ export type Alert =
   | { kind: "testFailed"; id: string; name: string; jobId: string }
   | { kind: "missing"; id: string; name: string; count: number }
   | { kind: "cleanHeld"; id: string; name: string }
+  | { kind: "databaseGone"; id: string; name: string }
   | { kind: "copyMissing"; id: string; name: string; storage: string }
   | { kind: "policyStale"; id: string; name: string; since: Date | null };
 
@@ -76,11 +79,14 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
         name: true,
         paused: true,
         cleanHoldAt: true,
+        allDatabases: true,
+        dbExcludes: true,
+        databases: { orderBy: { name: "asc" }, select: { name: true, cleanHoldAt: true, missingSince: true } },
         jobs: {
-          where: { kind: "BACKUP", status: { in: ["SUCCEEDED", "FAILED"] } },
+          where: { kind: { in: ["BACKUP", "LIST"] }, ...withStatus(["SUCCEEDED", "FAILED"]) },
           orderBy: { finishedAt: "desc" },
           take: 1,
-          select: { id: true, status: true, error: true },
+          select: { id: true, status: true, batchStatus: true, error: true },
         },
         _count: { select: { jobs: { where: { status: { in: ["QUEUED", "RUNNING"] } } } } },
       },
@@ -97,8 +103,9 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
         jobs: {
           where: { kind: "RESTORE", restoreMode: "TEST", status: { in: ["SUCCEEDED", "FAILED"] } },
           orderBy: { finishedAt: "desc" },
-          take: 1,
-          select: { id: true, status: true },
+          // The last test of each database, or of the one source.
+          distinct: ["database"],
+          select: { id: true, status: true, database: true },
         },
       },
       orderBy: { name: "asc" },
@@ -128,18 +135,28 @@ export async function getAlerts(now = new Date()): Promise<Alert[]> {
   // A failure that's being retried right now isn't news yet.
   for (const p of policies) {
     const last = p.jobs[0];
-    if (last?.status === "FAILED" && p._count.jobs === 0) {
+    if (last && effectiveStatus(last) === "FAILED" && p._count.jobs === 0) {
       alerts.push({ kind: "policyFailed", id: p.id, name: p.name, jobId: last.id, error: last.error });
     }
   }
   for (const p of tested) {
-    if (p.jobs[0]?.status === "FAILED") alerts.push({ kind: "testFailed", id: p.id, name: p.name, jobId: p.jobs[0].id });
+    const there = policies.find((policy) => policy.id === p.id)?.databases.filter((row) => !row.missingSince).map((row) => row.name) ?? [];
+    const failed = p.jobs.filter((job) => job.status === "FAILED" && (job.database === null ? job === p.jobs[0] : there.includes(job.database)));
+    if (failed.length > 0) {
+      alerts.push({ kind: "testFailed", id: p.id, name: withDatabases(p.name, failed.map((job) => job.database)), jobId: failed[0].id });
+    }
   }
   const names = new Map(policies.map((p) => [p.id, p.name]));
   for (const m of missing) {
     alerts.push({ kind: "missing", id: m.policyId, name: names.get(m.policyId) ?? "", count: m._count._all });
   }
-  for (const p of policies) if (p.cleanHoldAt) alerts.push({ kind: "cleanHeld", id: p.id, name: p.name });
+  for (const p of policies) {
+    const held = p.databases.filter((row) => row.cleanHoldAt).map((row) => row.name);
+    if (p.cleanHoldAt || held.length > 0) alerts.push({ kind: "cleanHeld", id: p.id, name: withDatabases(p.name, held) });
+    // One the policy leaves out by now isn't missed.
+    const gone = p.allDatabases ? p.databases.filter((row) => row.missingSince && !isExcluded(row.name, excludesOf(p.dbExcludes))).map((row) => row.name) : [];
+    if (gone.length > 0) alerts.push({ kind: "databaseGone", id: p.id, name: withDatabases(p.name, gone) });
+  }
   for (const p of late) alerts.push({ kind: "copyMissing", ...p });
   for (const p of overdue) alerts.push({ kind: "policyStale", id: p.id, name: p.name, since: p.lastBackupAt });
   return alerts;
@@ -177,17 +194,17 @@ export async function runsByDay(timezone: string, now = new Date()): Promise<Day
   const index = new Map(days.map((day, i) => [day.day, i]));
   const jobs = await db.job.findMany({
     where: {
-      kind: "BACKUP",
-      status: { in: ["SUCCEEDED", "FAILED"] },
+      kind: { in: ["BACKUP", "LIST"] },
+      ...withStatus(["SUCCEEDED", "FAILED"]),
       // A day of slack either side of the zone's midnight; the keys sort it out.
       finishedAt: { gte: new Date(now.getTime() - (CHART_DAYS + 1) * 24 * 60 * 60_000) },
     },
-    select: { status: true, finishedAt: true },
+    select: { status: true, batchStatus: true, finishedAt: true },
   });
   for (const job of jobs) {
     const i = index.get(dayKey(job.finishedAt!, timezone));
     if (i === undefined) continue;
-    if (job.status === "SUCCEEDED") days[i].ok++;
+    if (effectiveStatus(job) === "SUCCEEDED") days[i].ok++;
     else days[i].failed++;
   }
   return days;

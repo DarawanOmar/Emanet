@@ -65,6 +65,8 @@ enum JobKind {
   RESTORE
   /// Brings a backup that is in one of its storages to another.
   COPY
+  /// Asks a server for its databases; a BACKUP of each follows, with this run as parent (lib/server/batches.ts).
+  LIST
 }
 
 enum JobTrigger {
@@ -128,6 +130,8 @@ enum NotificationKind {
   /// A server's disk is almost full.
   DISK_LOW
   WEEKLY_SUMMARY
+  /// A database that was backed up is no longer on the server.
+  DATABASE_GONE
 }
 
 enum NotificationStatus {
@@ -325,6 +329,9 @@ model BackupPolicy {
   dbUser           String?
   dbPasswordEnc    String?           @db.Text
   dbName           String?
+  /// Every database on the server instead of dbName (which is empty then), and the names or patterns left out (string[]).
+  allDatabases     Boolean           @default(false)
+  dbExcludes       Json?
 
   /// DIRECTORY: absolute path on the server, and glob patterns to leave out.
   sourcePath       String?           @db.VarChar(1024)
@@ -381,9 +388,31 @@ model BackupPolicy {
 
   jobs      Job[]
   artifacts Artifact[]
+  databases PolicyDatabase[]
 
   @@index([paused, nextRunAt])
   @@index([serverId])
+}
+
+/// A database seen by a policy that backs up all of them, and what is kept per
+/// database there. The row goes when the owner confirms the database is gone.
+model PolicyDatabase {
+  id             String       @id @default(cuid())
+  policyId       String
+  policy         BackupPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  /// Upper and lower case differ (utf8mb4_bin, set in the migration).
+  name           String       @db.VarChar(64)
+  lastSeenAt     DateTime
+  /// Not on the server since: its backups are kept until the owner confirms.
+  missingSince   DateTime?
+  /// As on BackupPolicy, for this database alone.
+  cleanHoldAt    DateTime?
+  cleanHoldJobId String?
+  nextTestAt     DateTime?
+  lastTestedAt   DateTime?
+  createdAt      DateTime     @default(now())
+
+  @@unique([policyId, name])
 }
 
 /// One run on an agent: a backup, or a restore of an artifact. The table is the
@@ -398,6 +427,15 @@ model Job {
   policy           BackupPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
   serverId         String
   server           Server       @relation(fields: [serverId], references: [id], onDelete: Cascade)
+
+  /// The database, for a policy that backs up all of them (utf8mb4_bin, set in the migration).
+  database         String?      @db.VarChar(64)
+  /// The LIST run that queued this backup.
+  parentId         String?
+  parent           Job?         @relation("Batch", fields: [parentId], references: [id], onDelete: SetNull)
+  children         Job[]        @relation("Batch")
+  /// LIST: how the backups it queued are doing, together. finishedAt is set when they are done.
+  batchStatus      JobStatus?
 
   /// RESTORE: the backup to restore, where to, and how.
   sourceArtifactId String?
@@ -446,6 +484,7 @@ model Job {
   @@index([policyId, status])
   @@index([status, createdAt])
   @@index([createdAt])
+  @@index([parentId])
 }
 
 /// A job's log, line by line.
@@ -474,6 +513,8 @@ model Artifact {
 
   /// What it was made from: the policy may point elsewhere by now (lib/server/source.ts).
   source     Json?
+  /// The database, when its policy backs up all of them: the keep rule counts each on its own.
+  database   String?           @db.VarChar(64)
   objectKey  String            @db.VarChar(1024)
   /// Multipart upload id until storage has put the parts together; aborted if the job fails.
   /// GDRIVE: the upload session's address, sealed.
@@ -502,6 +543,7 @@ model Artifact {
 
   @@unique([jobId, storageId])
   @@index([policyId, status, createdAt])
+  @@index([policyId, database, createdAt])
   @@index([storageId, status])
   @@index([status, checkedAt])
 }

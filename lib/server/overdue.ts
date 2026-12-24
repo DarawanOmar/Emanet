@@ -1,4 +1,5 @@
 import { nextRuns } from "@/lib/schedule";
+import { effectiveStatus, withStatus } from "@/lib/server/batches";
 import { db } from "@/lib/server/db";
 import { ACTIVE_STATUSES } from "@/lib/server/jobs";
 import { notify } from "@/lib/server/notifications";
@@ -22,7 +23,7 @@ export function isOverdue(policy: { cron: string; timezone: string }, since: Dat
  */
 export async function overduePolicies(now = new Date()) {
   const policies = await db.backupPolicy.findMany({
-    where: { paused: false, jobs: { none: { kind: "BACKUP", status: { in: [...ACTIVE_STATUSES] } } } },
+    where: { paused: false, jobs: { none: { kind: { in: ["BACKUP", "LIST"] }, status: { in: [...ACTIVE_STATUSES] } } } },
     orderBy: { name: "asc" },
     select: {
       id: true,
@@ -33,16 +34,16 @@ export async function overduePolicies(now = new Date()) {
       overdueNotifiedAt: true,
       server: { select: { name: true } },
       jobs: {
-        where: { kind: "BACKUP", status: { in: ["SUCCEEDED", "FAILED"] } },
+        where: { kind: { in: ["BACKUP", "LIST"] }, ...withStatus(["SUCCEEDED", "FAILED"]) },
         orderBy: { finishedAt: "desc" },
         take: 1,
-        select: { status: true },
+        select: { status: true, batchStatus: true },
       },
       artifacts: { where: { status: "VERIFIED" }, orderBy: { createdAt: "desc" }, take: 1, select: { createdAt: true } },
     },
   });
   return policies.flatMap(({ jobs, artifacts, ...policy }) => {
-    if (jobs[0]?.status === "FAILED") return [];
+    if (jobs[0] && effectiveStatus(jobs[0]) === "FAILED") return [];
     const lastBackupAt = artifacts[0]?.createdAt ?? null;
     const since = lastBackupAt && lastBackupAt > policy.watchedSince ? lastBackupAt : policy.watchedSince;
     return isOverdue(policy, since, now) ? [{ ...policy, lastBackupAt }] : [];

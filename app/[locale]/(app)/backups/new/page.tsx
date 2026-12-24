@@ -43,6 +43,8 @@ async function NewPolicy() {
     dbUser: "",
     dbPassword: "",
     dbName: "",
+    allDatabases: false,
+    dbExcludes: "",
     sourcePath: "",
     excludes: "",
     frequency: "DAILY",

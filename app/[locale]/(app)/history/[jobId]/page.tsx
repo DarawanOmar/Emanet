@@ -7,7 +7,7 @@ import { AutoRefresh } from "@/components/app-events";
 import { BackLink } from "@/components/back-link";
 import { CodeBlock } from "@/components/form";
 import { CancelJobButton, RunNowButton } from "@/components/job-actions";
-import { JobLog, JobProgress, StageTimeline, runDuration } from "@/components/jobs";
+import { BatchList, JobLog, JobProgress, StageTimeline, runDuration } from "@/components/jobs";
 import { Column, Facts, Panel, Pill } from "@/components/parts";
 import { ArtifactStatusPill, JobStatusPill } from "@/components/status";
 import { ButtonLink, PageHeader, ScreenSkeleton, cx } from "@/components/ui";
@@ -65,6 +65,12 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
         ) : (
           <Pill>{t.jobs.triggers[job.trigger]}</Pill>
         )}
+        {job.database !== null && (
+          <Pill>
+            <bdi className="code">{job.database}</bdi>
+          </Pill>
+        )}
+        {job.batch && <Pill>{fmt(t.jobs.databasesCount, { n: job.batch.total })}</Pill>}
         {job.maxAttempts > 1 && <Pill>{fmt(t.jobs.attempt, { n: job.attempt, max: job.maxAttempts })}</Pill>}
       </div>
 
@@ -102,7 +108,7 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
 
         {(job.status === "FAILED" || (restore && job.status === "CANCELED")) && job.error && (
           <Panel title={t.jobs.error} className="!bg-neg-soft">
-            <p className="break-words text-neg">{job.error}</p>
+            <p dir="auto" className="rtl:text-right break-words text-neg">{job.error}</p>
           </Panel>
         )}
 
@@ -126,9 +132,15 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
         )}
 
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-          <Panel title={t.jobs.stagesTitle}>
-            <StageTimeline t={t} job={job} encrypted={job.artifact?.encrypted ?? job.policy.encrypt} />
-          </Panel>
+          {job.kind === "LIST" ? (
+            <Panel title={t.jobs.databases} action={job.batch ? <span className="num text-sm text-ink-3">{formatBytes(job.batch.bytes)}</span> : undefined}>
+              {job.batch ? <BatchList t={t} locale={locale} batch={job.batch} /> : <p className="text-sm text-ink-3">{t.jobs.listing}</p>}
+            </Panel>
+          ) : (
+            <Panel title={t.jobs.stagesTitle}>
+              <StageTimeline t={t} job={job} encrypted={job.artifact?.encrypted ?? job.policy.encrypt} />
+            </Panel>
+          )}
 
           <Panel title={t.backups.details}>
             <Facts
@@ -149,6 +161,19 @@ async function JobDetailScreen({ params }: Pick<PageProps<"/[locale]/history/[jo
                     </Link>
                   ),
                 },
+                ...(job.database !== null ? [{ label: t.backups.dbName, value: <bdi className="code">{job.database}</bdi> }] : []),
+                ...(job.parentId
+                  ? [
+                      {
+                        label: t.jobs.partOf,
+                        value: (
+                          <Link href={`/${locale}/history/${job.parentId}`} className={linkClass}>
+                            {t.jobs.wholeRun}
+                          </Link>
+                        ),
+                      },
+                    ]
+                  : []),
                 ...(restore
                   ? [
                       {

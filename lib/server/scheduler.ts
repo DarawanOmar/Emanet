@@ -1,6 +1,7 @@
 import { JOB_GIVE_UP_MS, JOB_STALE_MS } from "@/lib/agent-protocol";
 import { nextRuns } from "@/lib/schedule";
 import { flagOfflineAgents } from "@/lib/server/agent";
+import { closeFinishedBatches } from "@/lib/server/batches";
 import { queueDueTests } from "@/lib/server/auto-test";
 import { queueMissingCopies } from "@/lib/server/copies";
 import { db } from "@/lib/server/db";
@@ -93,7 +94,11 @@ export async function failAbandonedRuns(now = new Date()) {
     where: {
       status: "QUEUED",
       runAfter: { lt: new Date(now.getTime() - QUEUE_TIMEOUT_MS) },
-      server: { OR: [{ lastSeenAt: null }, { lastSeenAt: { lt: new Date(now.getTime() - ONLINE_WINDOW_MS) } }] },
+      OR: [
+        { parentId: null, server: { OR: [{ lastSeenAt: null }, { lastSeenAt: { lt: new Date(now.getTime() - ONLINE_WINDOW_MS) } }] } },
+        // One of many may wait for hours while the others run: only an agent that is away as long ends it.
+        { server: { OR: [{ lastSeenAt: null }, { lastSeenAt: { lt: new Date(now.getTime() - QUEUE_TIMEOUT_MS) } }] } },
+      ],
     },
     select: { id: true },
   });
@@ -147,6 +152,7 @@ export async function tick(now = new Date()): Promise<TickReport> {
   await step("heartbeat", () => stampAlive(now));
   const runs = await step("schedule", () => queueDueRuns(now));
   const abandoned = await step("timeouts", () => failAbandonedRuns(now));
+  await step("batches", () => closeFinishedBatches(now));
   const copying = await step("extra copies", () => queueMissingCopies(now));
   const testing = await step("test restores", () => queueDueTests(now));
   const offline = await step("offline agents", () => flagOfflineAgents(now));

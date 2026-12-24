@@ -53,6 +53,7 @@ const SWITCH: Record<NotificationKind, Exclude<keyof NotificationSettings, "to" 
   BACKUP_SIZE: "onSize",
   DISK_LOW: "onDisk",
   WEEKLY_SUMMARY: "weekly",
+  DATABASE_GONE: "onFailure",
 };
 
 /** The kind's switch is on (by email and push alike). */

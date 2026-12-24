@@ -125,7 +125,11 @@ async function sourceCommand(source: BackupSource, workDir: string, jobId: strin
 }
 
 /** Runs the source command into gzip (and encryption) and a file, hashing as it goes. */
-async function createBackupFile(job: BackupJobSpec, source: Source, file: string, reporter: Reporter) {
+export async function createBackupFile(job: BackupJobSpec, source: Source, file: string, reporter: Reporter) {
+  // Before the program starts: deriving the key takes a moment, and Node throws
+  // away the output of a program that has ended by the time anyone reads it.
+  const encryptor = job.encryption ? await createEncryptor(job.encryption.passphrase) : null;
+  if (reporter.signal.aborted) throw reporter.signal.reason;
   const child = spawn(source.command, source.args, { stdio: ["ignore", "pipe", "pipe"], env: source.env });
   const onAbort = () => child.kill("SIGTERM");
   reporter.signal.addEventListener("abort", onAbort, { once: true });
@@ -150,7 +154,6 @@ async function createBackupFile(job: BackupJobSpec, source: Source, file: string
       reporter.progress(total, null);
     }
   }, sha256);
-  const encryptor = job.encryption ? await createEncryptor(job.encryption.passphrase) : null;
 
   const streams: Array<NodeJS.ReadableStream | NodeJS.WritableStream | NodeJS.ReadWriteStream> = [
     child.stdout,
@@ -200,6 +203,8 @@ async function createBackupFile(job: BackupJobSpec, source: Source, file: string
   } else if (lines.length > 0) {
     for (const line of lines.slice(-5)) reporter.log("WARN", line);
   }
+  // Even an empty database or folder dumps to something: this is no backup, whatever the program says.
+  if (raw.bytes === 0) throw new Error(`${path.basename(source.command)} finished without an error but wrote nothing.`);
   return { rawBytes: raw.bytes, size: out.bytes, sha256: sha256.digest("hex") };
 }
 

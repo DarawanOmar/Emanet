@@ -57,6 +57,7 @@ export type NotificationData = {
   WORKER_UP: { at: string };
   BACKUP_SIZE: { jobId: string; policyName: string; serverName: string; change: "SHRANK" | "GREW"; size: number; usual: number };
   DISK_LOW: { serverId: string; serverName: string; free: number; total: number | null };
+  DATABASE_GONE: { policyId: string; policyName: string; serverName: string; databases: string[] };
   WEEKLY_SUMMARY: {
     succeeded: number;
     failed: number;
@@ -206,6 +207,16 @@ function content<K extends NotificationKind>(t: Dict, kind: K, raw: Notification
         subject: fmt(shrank ? t.emails.shrankSubject : t.emails.grewSubject, vars),
         lines: [fmt(t.emails.sizeBody, vars), shrank ? t.emails.shrankCheck : t.emails.grewCheck],
         link: `${base}/history/${d.jobId}`,
+      };
+    }
+    case "DATABASE_GONE": {
+      const d = raw as NotificationData["DATABASE_GONE"];
+      const names = d.databases.slice(0, 20).join(", ") + (d.databases.length > 20 ? `, +${d.databases.length - 20}` : "");
+      const vars = { policy: d.policyName, server: d.serverName, names };
+      return {
+        subject: fmt(t.emails.goneSubject, vars),
+        lines: [fmt(t.emails.goneBody, vars), t.emails.goneKept],
+        link: `${base}/backups/${d.policyId}`,
       };
     }
     case "DISK_LOW": {

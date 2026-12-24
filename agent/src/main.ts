@@ -14,6 +14,7 @@ import {
 import { Api, AppError } from "./api";
 import { runBackup, StoppedError } from "./backup";
 import { runCopy } from "./copy";
+import { runList } from "./list";
 import { runRestore } from "./restore";
 import { DEFAULT_CONFIG_PATH, WORK_DIR, loadConfig, saveConfig, setting } from "./config";
 import { createDecryptor } from "./crypto";
@@ -190,6 +191,7 @@ async function run() {
         if (claimed.kind === "BACKUP") await runBackup(api, claimed, WORK_DIR, reporter);
         else if (claimed.kind === "RESTORE") await runRestore(api, claimed, WORK_DIR, reporter);
         else if (claimed.kind === "COPY") await runCopy(api, claimed, WORK_DIR, reporter);
+        else if (claimed.kind === "LIST") await runList(api, claimed, WORK_DIR, reporter);
         else {
           await reporter.stop();
           await api.post(`/jobs/${(claimed as { id: string }).id}/fail`, {

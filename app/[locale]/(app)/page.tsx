@@ -8,6 +8,7 @@ import {
   Copy,
   Cpu,
   Database,
+  DatabaseZap,
   FileWarning,
   FlaskConical,
   HardDrive,
@@ -191,6 +192,7 @@ const ALERT_ICON: Record<Alert["kind"], LucideIcon> = {
   testFailed: FlaskConical,
   missing: FileWarning,
   cleanHeld: ShieldAlert,
+  databaseGone: DatabaseZap,
   copyMissing: Copy,
   policyStale: Clock,
 };
@@ -205,6 +207,7 @@ const ALERT_TONE: Record<Alert["kind"], "neg" | "warn"> = {
   testFailed: "neg",
   missing: "neg",
   cleanHeld: "warn",
+  databaseGone: "warn",
   copyMissing: "warn",
   policyStale: "warn",
 };
@@ -230,6 +233,8 @@ function alertText(t: Dict, alert: Alert, timezone: string) {
       return fmt(alert.count === 1 ? a.missingOne : a.missing, { name: alert.name, n: alert.count });
     case "cleanHeld":
       return fmt(a.cleanHeld, { name: alert.name });
+    case "databaseGone":
+      return fmt(a.databaseGone, { name: alert.name });
     case "copyMissing":
       return fmt(a.copyMissing, { name: alert.name, storage: alert.storage });
     case "policyStale":

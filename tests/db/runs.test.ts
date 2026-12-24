@@ -52,6 +52,7 @@ const load = async () => ({
   ...(await import("../../lib/server/agent")),
   ...(await import("../../lib/server/disk")),
   ...(await import("../../lib/server/weekly")),
+  ...(await import("../../lib/server/batches")),
   uploadResumable: (await import("../../agent/src/upload")).uploadResumable,
 });
 type App = Awaited<ReturnType<typeof load>>;
@@ -105,6 +106,12 @@ async function upload(policyId: string, format: "sql.gz" | "tar.gz" = "sql.gz") 
   assert.ok(queued.ok);
   const spec = await app.claimJob(serverId);
   assert.equal(spec?.id, queued.jobId);
+  return carry(queued.jobId, format);
+}
+
+/** Uploads the file of a backup the agent has claimed. */
+async function carry(jobId: string, format: "sql.gz" | "tar.gz" = "sql.gz") {
+  const queued = { jobId };
   const body = Buffer.from(`backup ${queued.jobId}`);
   const md5 = createHash("md5").update(body).digest("base64");
   const started = await app.startUpload(serverId, queued.jobId, {
@@ -673,7 +680,7 @@ test("a failed test restore is alerted on, tried once more a day later, then at 
 
 test("the policy form: test restores and their account", { skip }, async () => {
   const input = {
-    name: "Shop", serverId, storageId, extraStorageIds: [], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
+    name: "Shop", serverId, storageId, extraStorageIds: [], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", allDatabases: false, dbExcludes: "", sourcePath: "", excludes: "",
     frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
     retentionMode: "DAYS" as const, retentionValue: 30, keepDaily: 7, keepWeekly: 4, keepMonthly: 12, autoClean: false, testEvery: "WEEKLY" as const, testDbUser: "tester", testDbPassword: "pw",
   };
@@ -810,7 +817,7 @@ test("after a far smaller backup nothing is deleted until the owner says it is f
   assert.deepEqual([refusedClean?.held, refusedClean?.deleted], [true, 0]);
   assert.deepEqual(await standing(), [good[2], small.id]);
   const stored = await app.storedBackups(id);
-  assert.deepEqual([stored?.hold?.jobId, stored?.expiredCount], [small.jobId, 1]);
+  assert.deepEqual([stored?.holds.map((hold) => [hold.jobId, hold.expired.count]), stored?.expiredCount], [[[small.jobId, 1]], 0]);
   assert.ok((await app.getAlerts()).some((alert) => alert.kind === "cleanHeld" && alert.id === id));
   assert.equal((await app.retentionSnapshot(id)).held, true);
 
@@ -820,7 +827,7 @@ test("after a far smaller backup nothing is deleted until the owner says it is f
   assert.equal(await app.releaseHold(id, holding.cleanHoldAt!), "Shop");
   assert.equal((await app.applyRetention(id))?.deleted, 1);
   assert.deepEqual(await standing(), [small.id]);
-  assert.equal((await app.storedBackups(id))?.hold, null);
+  assert.deepEqual((await app.storedBackups(id))?.holds, []);
 });
 
 test("daily, weekly and monthly: saved, previewed and deleted alike", { skip }, async () => {
@@ -843,7 +850,7 @@ test("daily, weekly and monthly: saved, previewed and deleted alike", { skip }, 
   assert.deepEqual(left.map((row) => day(row.createdAt)), stay);
 
   const input = {
-    name: "Shop", serverId, storageId, extraStorageIds: [], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
+    name: "Shop", serverId, storageId, extraStorageIds: [], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", allDatabases: false, dbExcludes: "", sourcePath: "", excludes: "",
     frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
     retentionMode: "TIERED" as const, retentionValue: 30, keepDaily: 5, keepWeekly: 0, keepMonthly: 24, autoClean: false, testEvery: "OFF" as const, testDbUser: "", testDbPassword: "",
   };
@@ -856,6 +863,220 @@ test("daily, weekly and monthly: saved, previewed and deleted alike", { skip }, 
   assert.deepEqual(none, { ok: false, error: "retentionInvalid", field: "keepDaily" });
   const other = app.checkPolicy({ ...input, retentionMode: "DAYS", keepDaily: 0 });
   assert.ok(other.ok && other.data.keepDaily === 7, "not shown under another rule, so never an error there");
+});
+
+/** A policy for all databases, on a server whose agent is new enough. */
+async function everything(data: Partial<Prisma.BackupPolicyUncheckedCreateInput> = {}) {
+  await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.9.0", lastSeenAt: new Date() } });
+  return policy({ name: "Everything", allDatabases: true, dbName: null, dbExcludes: ["test_*"], ...data });
+}
+/** One run: the agent lists `names`, then backs each of them up, but for those that `fail`. */
+async function runAll(policyId: string, names: string[], fail: string[] = []) {
+  const queued = await app.enqueueBackup(policyId, { trigger: "MANUAL", requireAgent: true });
+  assert.ok(queued.ok);
+  const list = await app.claimJob(serverId);
+  assert.ok(list?.kind === "LIST" && list.id === queued.jobId && list.source.database === "");
+  assert.ok((await app.finishList(serverId, list.id, { databases: names })).ok);
+  const jobs = new Map<string, string>();
+  for (let spec = await app.claimJob(serverId); spec; spec = await app.claimJob(serverId)) {
+    assert.ok(spec.kind === "BACKUP" && spec.source.type === "MYSQL");
+    jobs.set(spec.source.database, spec.id);
+    if (fail.includes(spec.source.database)) await app.failJobFromAgent(serverId, spec.id, { error: "Table is broken", stage: "CREATE" });
+    else assert.ok((await (await carry(spec.id)).finish()).ok);
+  }
+  return { listId: queued.jobId, jobs, list: await app.db.job.findUniqueOrThrow({ where: { id: queued.jobId } }) };
+}
+const about = async (kind: Parameters<typeof alertsOf>[0], name: string) =>
+  (await alertsOf(kind)).map((row) => row.data as Record<string, unknown>).filter((data) => String(data.policyName).startsWith(name));
+
+test("all databases: each gets its own backup, and one that fails doesn't stop the others", { skip }, async () => {
+  await withRecipient();
+  const { id, name } = await everything({ name: `Everything ${count}` });
+  const run = await runAll(id, ["shop", "blog", "test_shop", "Shop", "my crm"], ["blog"]);
+  assert.deepEqual([...run.jobs.keys()], ["shop", "blog", "Shop", "my crm"], "test_* is left out, upper and lower case differ");
+  assert.deepEqual([run.list.status, run.list.batchStatus, run.list.error], ["SUCCEEDED", "FAILED", "1 of 4 databases failed: blog."]);
+  assert.ok(run.list.finishedAt);
+
+  const made = await app.db.artifact.findMany({ where: { policyId: id, status: "VERIFIED" }, orderBy: { createdAt: "asc" } });
+  assert.deepEqual(made.map((row) => row.database), ["shop", "Shop", "my crm"]);
+  assert.match(made[2].objectKey, /\/my-crm\//);
+  assert.equal(new Set(made.map((row) => row.objectKey)).size, 3);
+  const point = await app.restore.getRestorePoint(made[0].id);
+  assert.deepEqual([point?.source.name, point?.latest], ["shop", true]);
+  assert.match((await app.restore.getRestorePoint(made[2].id))!.defaultTarget, /^my_crm_restored_/);
+  assert.ok((await restore(made[0].id, { confirm: "shop" })).ok);
+  const back = await app.claimJob(serverId);
+  assert.ok(back?.kind === "RESTORE" && back.target.type === "MYSQL" && back.target.database === "shop");
+  await app.finishFailed(back.id, { error: "stop", canceled: true });
+
+  const [alert, ...more] = await about("BACKUP_FAILED", name);
+  assert.equal(more.length, 0, "one alert for the whole run");
+  assert.equal(alert.policyName, `${name} (blog)`);
+  assert.match(String(alert.error), /blog: Table is broken/);
+  const row = (await app.listJobs({ policyId: id, filter: "failed" })).jobs.find((job) => job.id === run.listId);
+  assert.deepEqual([row?.status, row?.batch?.total, row?.batch?.succeeded, row?.batch?.failed], ["FAILED", 4, 3, 1]);
+  assert.equal((await app.listJobs({ policyId: id, filter: "all" })).jobs.filter((job) => job.kind === "BACKUP").length, 0);
+  assert.ok((await app.getAlerts()).some((one) => one.kind === "policyFailed" && one.id === id && one.jobId === run.listId));
+});
+
+test("all databases: a failed one is tried again alone, while the others go on", { skip }, async () => {
+  const { id } = await everything();
+  const queued = await app.enqueueBackup(id, { trigger: "SCHEDULE", scheduledFor: new Date() });
+  assert.ok(queued.ok);
+  await app.claimJob(serverId);
+  await app.finishList(serverId, queued.jobId, { databases: ["a", "b"] });
+  assert.ok((await app.finishList(serverId, queued.jobId, { databases: ["a", "b"] })).ok, "the same list again changes nothing");
+  assert.equal(await app.db.job.count({ where: { parentId: queued.jobId } }), 2);
+  const first = await app.claimJob(serverId);
+  await app.failJobFromAgent(serverId, first!.id, { error: "Lost connection", stage: "CREATE" });
+  const retry = await app.db.job.findFirstOrThrow({ where: { parentId: queued.jobId, trigger: "RETRY" } });
+  assert.deepEqual([retry.database, retry.status, retry.attempt], ["a", "QUEUED", 2]);
+  assert.deepEqual(await app.enqueueBackup(id, { trigger: "MANUAL" }).then((again) => again.ok), false, "no second run at the same time");
+  const second = await app.claimJob(serverId);
+  assert.ok((await (await carry(second!.id)).finish()).ok);
+  const parent = () => app.db.job.findUniqueOrThrow({ where: { id: queued.jobId } });
+  assert.equal((await parent()).batchStatus, "RUNNING", "waits for the retry");
+  await app.db.job.update({ where: { id: retry.id }, data: { runAfter: new Date(0) } });
+  await app.claimJob(serverId);
+  assert.ok((await (await carry(retry.id)).finish()).ok);
+  assert.equal((await parent()).batchStatus, "SUCCEEDED");
+  assert.equal((await app.getJob(queued.jobId))?.batch?.items.length, 2, "an attempt isn't a database");
+
+  // Stopping the run stops all of it.
+  const next = await app.enqueueBackup(id, { trigger: "MANUAL" });
+  assert.ok(next.ok);
+  await app.claimJob(serverId);
+  await app.finishList(serverId, next.jobId, { databases: ["a", "b"] });
+  assert.ok((await app.cancelJob(next.jobId)).ok);
+  assert.equal(await app.claimJob(serverId), null);
+  assert.equal((await app.db.job.findUniqueOrThrow({ where: { id: next.jobId } })).batchStatus, "CANCELED");
+  assert.ok((await app.enqueueBackup(id, { trigger: "MANUAL" })).ok, "and the next can start");
+});
+
+test("all databases: the keep rule, the size check and its hold are per database", { skip }, async () => {
+  const { id } = await everything({ retentionMode: "LATEST" });
+  for (let n = 0; n < 3; n++) {
+    await runAll(id, ["big", "tiny"]);
+    const age = new Date(Date.now() - (5 - n) * HOUR);
+    for (const [database, size] of [["big", 50 * MiB], ["tiny", 100]] as const) {
+      const newest = await app.db.artifact.findFirstOrThrow({ where: { policyId: id, database }, orderBy: { createdAt: "desc" } });
+      await app.db.artifact.update({ where: { id: newest.id }, data: { size: BigInt(size), createdAt: age, verifiedAt: age } });
+    }
+  }
+  const small = await runAll(id, ["big", "tiny"]);
+  const held = await app.db.policyDatabase.findMany({ where: { policyId: id }, orderBy: { name: "asc" } });
+  assert.deepEqual(held.map((row) => [row.name, row.cleanHoldJobId]), [["big", small.jobs.get("big")], ["tiny", null]]);
+  assert.equal((await app.db.backupPolicy.findUniqueOrThrow({ where: { id } })).cleanHoldAt, null);
+  const { copies, now } = await app.retentionSnapshot(id);
+  const saved = await app.db.backupPolicy.findUniqueOrThrow({ where: { id } });
+  assert.equal(previewRule(saved, [storageId], copies, now).goes, 6);
+  const stored = await app.storedBackups(id);
+  assert.deepEqual([stored?.expiredCount, stored?.holds.map((hold) => [hold.database, hold.expired.count])], [3, [["big", 3]]]);
+  assert.equal(stored?.items.filter((item) => item.latest).length, 2);
+
+  assert.equal((await app.applyRetention(id))?.deleted, 3, "only tiny's");
+  const left = async (database: string) => app.db.artifact.count({ where: { policyId: id, database, status: "VERIFIED" } });
+  assert.deepEqual([await left("big"), await left("tiny")], [4, 1]);
+  await app.releaseHold(id, new Date(), "big");
+  assert.equal((await app.applyRetention(id))?.deleted, 3);
+  assert.deepEqual([await left("big"), await left("tiny")], [1, 1]);
+});
+
+test("all databases: one that disappears is reported once, and keeps its backups until the owner decides", { skip }, async () => {
+  await withRecipient();
+  const { id, name } = await everything({ name: `Vanish ${count}`, retentionMode: "LATEST" });
+  await runAll(id, ["shop", "blog"]);
+  await runAll(id, ["shop", "blog"]);
+  await runAll(id, ["shop"]);
+  await runAll(id, ["shop"]);
+  const alerts = await about("DATABASE_GONE", name);
+  assert.deepEqual(alerts.map((data) => data.databases), [["blog"]]);
+  const { renderEmail } = await import("../../lib/server/emails");
+  for (const locale of ["en", "ckb", "ar"] as const) {
+    const email = renderEmail("DATABASE_GONE", alerts[0] as never, { locale, timezone: "UTC", appUrl: "https://x.test" });
+    assert.match(email.text, /blog/);
+    assert.doesNotMatch(email.text, /\{\w+\}/);
+  }
+  assert.ok((await app.getAlerts()).some((one) => one.kind === "databaseGone" && one.id === id));
+  await app.applyRetention(id);
+  const left = (database: string) => app.db.artifact.count({ where: { policyId: id, database, status: "VERIFIED" } });
+  assert.deepEqual([await left("shop"), await left("blog")], [1, 2], "the rule leaves the missing one alone");
+
+  assert.equal(await app.dropDatabase(id, "shop"), null, "still backed up");
+  const before = s3.objects.size;
+  assert.equal((await app.dropDatabase(id, "blog"))?.deleted, 2);
+  assert.equal(s3.objects.size, before - 2);
+  assert.deepEqual((await app.policyDatabases(id)).map((row) => row.name), ["shop"]);
+  assert.equal((await app.getAlerts()).some((one) => one.kind === "databaseGone" && one.id === id), false);
+
+  // Nothing listed at all is a failure, not a server without databases.
+  const empty = await app.enqueueBackup(id, { trigger: "MANUAL" });
+  assert.ok(empty.ok);
+  await app.claimJob(serverId);
+  await app.finishList(serverId, empty.jobId, { databases: [] });
+  assert.equal((await app.db.job.findUniqueOrThrow({ where: { id: empty.jobId } })).status, "FAILED");
+  assert.equal((await app.policyDatabases(id))[0].state, "COVERED");
+});
+
+test("all databases: test restores go through them one after the other", { skip }, async () => {
+  const { id } = await everything({ testEvery: "WEEKLY", nextTestAt: new Date(Date.now() - 2 * DAY) });
+  await runAll(id, ["a", "b"]);
+  const tested: Array<string | null> = [];
+  for (let n = 0; n < 3; n++) {
+    await app.queueDueTests();
+    const job = await app.db.job.findFirst({ where: { policyId: id, kind: "RESTORE", status: "QUEUED" } });
+    if (!job) break;
+    tested.push(job.database);
+    await app.claimJob(serverId);
+    assert.ok((await app.restore.finishRestore(serverId, job.id, { target: "x", items: 1, bytes: 1, details: [], safetyCopy: null })).ok);
+  }
+  assert.deepEqual(tested, ["a", "b"]);
+  const rows = await app.policyDatabases(id);
+  assert.ok(rows.every((row) => row.lastTestedAt));
+  assert.ok((await app.db.backupPolicy.findUniqueOrThrow({ where: { id } })).nextTestAt!.getTime() > Date.now() + 6 * DAY);
+});
+
+test("all databases: switched on for a policy that had one, and back", { skip }, async () => {
+  await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.9.0" } });
+  const input = {
+    name: "Switch", serverId, storageId, extraStorageIds: [], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", allDatabases: false, dbExcludes: "", sourcePath: "", excludes: "",
+    frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
+    retentionMode: "COUNT" as const, retentionValue: 2, keepDaily: 7, keepWeekly: 4, keepMonthly: 12, autoClean: false, testEvery: "OFF" as const, testDbUser: "", testDbPassword: "",
+  };
+  const save = async (id: string | null, change: Partial<typeof input>) => {
+    const checked = app.checkPolicy({ ...input, ...change });
+    assert.ok(checked.ok);
+    const saved = id ? await app.updatePolicy(id, checked.data) : await app.createPolicy(checked.data);
+    assert.ok(saved.ok);
+    return saved.policy.id;
+  };
+  const id = await save(null, {});
+  await backup(id);
+  await save(id, { allDatabases: true, dbExcludes: "test_*\n\n test_* " });
+  assert.deepEqual((await app.getPolicy(id))?.dbExcludes, ["test_*"]);
+  await runAll(id, ["shop", "blog"]);
+  assert.deepEqual((await app.policyDatabases(id)).map((row) => [row.name, row.count, row.state]), [["blog", 1, "COVERED"], ["shop", 2, "COVERED"]]);
+  const [point] = await app.restore.restorePoints({ policyId: id, database: "shop" });
+  assert.deepEqual([point.count, point.artifacts.length, point.databases.length], [2, 2, 2]);
+  assert.equal((await app.restore.restorePoints({ policyId: id }))[0].artifacts.length, 0);
+
+  await save(id, {});
+  await backup(id);
+  assert.deepEqual((await app.policyDatabases(id)).map((row) => [row.name, row.count, row.state]), [["blog", 1, "LEFT_OUT"]]);
+  assert.equal((await app.applyRetention(id))?.deleted, 1, "shop's three count together again");
+  assert.deepEqual(app.checkPolicy({ ...input, allDatabases: true, dbExcludes: "x".repeat(65) }), { ok: false, error: "dbExcludesInvalid", field: "dbExcludes" });
+  assert.ok(app.checkPolicy({ ...input, sourceType: "DIRECTORY", sourcePath: "/srv", allDatabases: true } as never).ok);
+});
+
+test("all databases: an old agent says so, and the policy can be deleted with its runs", { skip }, async () => {
+  const { id } = await everything();
+  await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.8.0" } });
+  assert.deepEqual(await app.enqueueBackup(id, { trigger: "MANUAL", requireAgent: true }), { ok: false, error: "agentTooOldAll" });
+  await app.db.server.update({ where: { id: serverId }, data: { agentVersion: "0.9.0" } });
+  await runAll(id, ["a", "b"]);
+  await app.db.artifact.updateMany({ where: { policyId: id }, data: { status: "DELETED" } });
+  assert.ok((await app.deletePolicy(id)).ok);
+  assert.equal(await app.db.job.count({ where: { policyId: id } }), 0);
 });
 
 test("an almost full disk is reported once, and again after there was room", { skip }, async () => {
@@ -1121,7 +1342,7 @@ test("two storages: the form refuses the same place twice, and an old agent fill
     data: { name: "Same", provider: "OTHER", endpoint: `${s3.url}/`, region: "x", bucket: "good", accessKeyId: "k", secretKeyEnc: app.sealSecret("s") },
   });
   const input = {
-    name: "Shop", serverId, storageId, extraStorageIds: [same.id], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", sourcePath: "", excludes: "",
+    name: "Shop", serverId, storageId, extraStorageIds: [same.id], sourceType: "MYSQL" as const, dbHost: "", dbPort: "", dbUser: "shop", dbPassword: "", dbName: "shop", allDatabases: false, dbExcludes: "", sourcePath: "", excludes: "",
     frequency: "DAILY" as const, time: "02:00", weekday: 0, monthDay: 1, cron: "", timezone: "UTC", compressionLevel: 6, encrypt: false,
     retentionMode: "DAYS" as const, retentionValue: 30, keepDaily: 7, keepWeekly: 4, keepMonthly: 12, autoClean: false, testEvery: "OFF" as const, testDbUser: "", testDbPassword: "",
   };

@@ -90,7 +90,7 @@ async function Backups() {
                 items={[
                   {
                     label: database ? t.backups.dbName : t.backups.sourcePath,
-                    value: <bdi className="code">{database ? policy.dbName : policy.sourcePath}</bdi>,
+                    value: policy.allDatabases ? t.backups.allDatabases : <bdi className="code">{database ? policy.dbName : policy.sourcePath}</bdi>,
                   },
                   { label: t.backups.server, value: policy.server.name },
                   { label: t.backups.storage, value: policy.storages.map((s) => s.name).join(" + ") },

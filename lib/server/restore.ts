@@ -13,10 +13,10 @@ import { insideFolder, isProtectedFolder } from "@/lib/protected-folders";
 import type { Artifact, RestoreMode, SourceType, StorageConnection } from "@/lib/generated/prisma/client";
 import { openSecret, sealSecret } from "@/lib/server/crypto";
 import { backupKey } from "@/lib/retention";
-import { backupCounts } from "@/lib/server/backup-count";
 import { MAX_STORAGES } from "@/lib/storages";
 import { db } from "@/lib/server/db";
 import { fileLink } from "@/lib/server/file-links";
+import { newestBackups } from "@/lib/server/newest";
 import { ACTIVE_STATUSES, logJob, notifyRestore, type JobFailure } from "@/lib/server/jobs";
 import { DB_NAME, DEFAULT_PORT } from "@/lib/server/policies";
 import { artifactSourceSelect, sourceOfArtifact, type BackupSource } from "@/lib/server/source";
@@ -53,7 +53,9 @@ export function defaultTarget(source: Pick<BackupSource, "type" | "name">, backu
   if (source.type !== "DIRECTORY") {
     const suffix = `_restored_${stamp(backupAt)}`;
     const max = source.type === "POSTGRES" ? 63 : 64;
-    return `${(source.name || "restore").slice(0, max - suffix.length)}${suffix}`;
+    // Only names the agent writes to (DB_NAME).
+    const name = (source.name || "restore").replace(source.type === "POSTGRES" ? /[^A-Za-z0-9_-]/g : /[^A-Za-z0-9_$-]/g, "_");
+    return `${name.slice(0, max - suffix.length)}${suffix}`;
   }
   const time = backupAt.toISOString().slice(11, 16).replace(":", "");
   return `${source.name || "/restore"}-restored-${stamp(backupAt)}-${time}`;
@@ -101,6 +103,7 @@ export async function enqueueRestore(
     select: {
       id: true,
       status: true,
+      database: true,
       ...artifactSourceSelect,
       policy: { select: { ...artifactSourceSelect.policy.select, name: true } },
     },
@@ -166,6 +169,7 @@ export async function enqueueRestore(
         trigger: auto ? "SCHEDULE" : "MANUAL",
         policyId: policy.id,
         serverId: server.id,
+        database: artifact.database,
         sourceArtifactId: artifact.id,
         restoreMode: raw.mode,
         restoreTarget: target,
@@ -325,7 +329,7 @@ const text = (value: unknown, max: number) => (typeof value === "string" ? value
  * too: the restore is there.
  */
 export async function finishRestore(serverId: string, jobId: string, body: RestoredRequest) {
-  const job = await db.job.findFirst({ where: { id: jobId, serverId }, select: { kind: true, status: true, restoreMode: true, policyId: true } });
+  const job = await db.job.findFirst({ where: { id: jobId, serverId }, select: { kind: true, status: true, restoreMode: true, policyId: true, database: true } });
   if (!job) return refuse(404, "jobNotFound", "No such job for this server.");
   if (job.kind !== "RESTORE") return refuse(409, "notRestore", "This job isn't a restore.");
   if (job.status === "SUCCEEDED") return { ok: true as const };
@@ -349,7 +353,10 @@ export async function finishRestore(serverId: string, jobId: string, body: Resto
     },
   });
   if (closed.count !== 1) return { ok: true as const }; // the same report, twice at once
-  if (job.restoreMode === "TEST") await db.backupPolicy.update({ where: { id: job.policyId }, data: { lastTestedAt: now } });
+  if (job.restoreMode === "TEST") {
+    await db.backupPolicy.update({ where: { id: job.policyId }, data: { lastTestedAt: now } });
+    if (job.database) await db.policyDatabase.updateMany({ where: { policyId: job.policyId, name: job.database }, data: { lastTestedAt: now } });
+  }
   await logJob(jobId, [
     ...details.map((message) => ({ level: "INFO" as const, stage: "RESTORE" as const, message })),
     ...(safetyCopy ? [{ level: "INFO" as const, stage: "RESTORE" as const, message: `Safety copy of what was there before: ${safetyCopy}` }] : []),
@@ -381,7 +388,7 @@ export async function browserDownload(artifactId: string) {
 const pointSelect = { id: true, createdAt: true, size: true, encrypted: true, checkedAt: true, jobId: true } as const;
 
 /** Policies with verified backups, each with its newest restore points. */
-export async function restorePoints(options: { policyId?: string; perPolicy?: number } = {}) {
+export async function restorePoints(options: { policyId?: string; perPolicy?: number; database?: string } = {}) {
   const perPolicy = options.perPolicy ?? 5;
   const rows = await db.backupPolicy.findMany({
     where: { ...(options.policyId ? { id: options.policyId } : {}), artifacts: { some: { status: "VERIFIED" } } },
@@ -394,7 +401,7 @@ export async function restorePoints(options: { policyId?: string; perPolicy?: nu
       sourcePath: true,
       server: { select: { id: true, name: true } },
       artifacts: {
-        where: { status: "VERIFIED" },
+        where: { status: "VERIFIED", database: options.database ?? null },
         orderBy: { createdAt: "desc" },
         // Each may be there more than once: one copy per storage.
         take: perPolicy * MAX_STORAGES,
@@ -402,7 +409,7 @@ export async function restorePoints(options: { policyId?: string; perPolicy?: nu
       },
     },
   });
-  const counts = await backupCounts();
+  const newest = await newestBackups(rows.map((row) => row.id));
   return rows.map((row) => {
     const points = new Map<string, (typeof row.artifacts)[number]>();
     for (const copy of row.artifacts) {
@@ -412,7 +419,9 @@ export async function restorePoints(options: { policyId?: string; perPolicy?: nu
     }
     return {
       ...row,
-      count: counts.get(row.id) ?? 0,
+      /** For a policy with all databases: the newest backup of each. Pick one to see its others. */
+      databases: newest.flatMap((backup) => (backup.policyId === row.id && backup.database !== null ? [{ ...backup, database: backup.database }] : [])),
+      count: newest.find((backup) => backup.policyId === row.id && backup.database === (options.database ?? null))?.count ?? 0,
       artifacts: [...points.values()].slice(0, perPolicy).map((a) => ({ ...a, size: Number(a.size) })),
     };
   });
@@ -427,6 +436,7 @@ export async function getRestorePoint(artifactId: string) {
     select: {
       ...pointSelect,
       status: true,
+      database: true,
       sha256: true,
       ...artifactSourceSelect,
       storage: { select: { name: true, bucket: true } },
@@ -437,7 +447,7 @@ export async function getRestorePoint(artifactId: string) {
   const { source, known } = await sourceOfArtifact(artifact);
   const [newest, otherCopies, servers] = await Promise.all([
     db.artifact.findFirst({
-      where: { policyId: artifact.policy.id, status: "VERIFIED" },
+      where: { policyId: artifact.policy.id, database: artifact.database, status: "VERIFIED" },
       orderBy: { createdAt: "desc" },
       select: { id: true, jobId: true },
     }),

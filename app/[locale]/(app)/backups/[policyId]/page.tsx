@@ -4,13 +4,13 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Check, X } from "lucide-react";
 import { AutoRefresh } from "@/components/app-events";
-import { CheckStorageButton, DeleteExpiredButton, ReleaseHoldButton } from "@/components/backup-actions";
+import { CheckStorageButton, DeleteExpiredButton, DropDatabaseButton, ReleaseHoldButton } from "@/components/backup-actions";
 import { BackLink } from "@/components/back-link";
 import { JobItem, JobList } from "@/components/jobs";
 import { Column, Empty, Facts, Panel, Pill, RowLink } from "@/components/parts";
 import { PolicyActions } from "@/components/policy-actions";
 import { ArtifactStatusPill } from "@/components/status";
-import { PageHeader, ScreenSkeleton } from "@/components/ui";
+import { PageHeader, ScreenSkeleton, cx } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
 import { formatBytes, formatDateTime, formatRelative, formatRun } from "@/lib/format";
 import { fmt, isolate } from "@/lib/i18n/config";
@@ -21,7 +21,7 @@ import { nextRuns } from "@/lib/schedule";
 import { db } from "@/lib/server/db";
 import { listJobs } from "@/lib/server/jobs";
 import { getPolicy } from "@/lib/server/policies";
-import { storedBackups, type StoredBackups } from "@/lib/server/retention";
+import { policyDatabases, storedBackups, type PolicyDatabaseRow, type StoredBackups } from "@/lib/server/retention";
 import { getTimezone } from "@/lib/server/settings";
 
 export async function generateMetadata(): Promise<Metadata> {
@@ -29,27 +29,30 @@ export async function generateMetadata(): Promise<Metadata> {
   return { title: t.backups.title };
 }
 
-export default function PolicyPage({ params }: PageProps<"/[locale]/backups/[policyId]">) {
+export default function PolicyPage({ params, searchParams }: PageProps<"/[locale]/backups/[policyId]">) {
   return (
     <Column>
       <Suspense fallback={<ScreenSkeleton />}>
-        <PolicyDetail params={params} />
+        <PolicyDetail params={params} searchParams={searchParams} />
       </Suspense>
     </Column>
   );
 }
 
-async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[policyId]">, "params">) {
+async function PolicyDetail({ params, searchParams }: PageProps<"/[locale]/backups/[policyId]">) {
   const { locale, t } = await getI18n();
   await requireUser(locale);
   const { policyId } = await params;
   const policy = await getPolicy(policyId);
   if (!policy) notFound();
+  const databases = await policyDatabases(policy.id);
+  const asked = (await searchParams).database;
+  const chosen = databases.find((row) => row.name === asked);
   const [agents, recent, timezone, stored] = await Promise.all([
     db.agentCredential.count({ where: { serverId: policy.server.id, revokedAt: null } }),
     listJobs({ policyId: policy.id, take: 5 }),
     getTimezone(),
-    storedBackups(policy.id),
+    storedBackups(policy.id, undefined, chosen?.name),
   ]);
   const running = recent.jobs.some((job) => job.status === "QUEUED" || job.status === "RUNNING");
 
@@ -105,7 +108,10 @@ async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[polic
               items={[
                 ...(database
                   ? [
-                      { label: t.backups.dbName, value: <bdi className="code">{policy.dbName}</bdi> },
+                      { label: t.backups.dbName, value: policy.allDatabases ? t.backups.allDatabases : <bdi className="code">{policy.dbName}</bdi> },
+                      ...(policy.dbExcludes.length > 0
+                        ? [{ label: t.backups.dbExcludes, value: <bdi className="code">{policy.dbExcludes.join(", ")}</bdi> }]
+                        : []),
                       {
                         label: t.backups.dbHost,
                         value: <bdi className="code">{`${policy.dbUser}@${policy.dbHost}:${policy.dbPort}`}</bdi>,
@@ -193,9 +199,13 @@ async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[polic
           <Panel title={t.backups.sectionKeep}>
             <p className="font-semibold">{retentionText(t, policy)}</p>
             {policy.autoClean && <p className="mt-1 text-sm text-ink-2">{t.backups.autoCleanOn}</p>}
-            <p className="mt-3 text-sm text-ink-3">{fmt(t.backups.backupsStored, { n: stored?.count ?? 0 })}</p>
+            <p className="mt-3 text-sm text-ink-3">{fmt(t.backups.backupsStored, { n: chosen ? databases.reduce((sum, row) => sum + row.count, 0) : (stored?.count ?? 0) })}</p>
           </Panel>
         </div>
+
+        {(policy.allDatabases || databases.length > 0) && (
+          <DatabasesPanel t={t} href={`/${locale}/backups/${policy.id}`} databases={databases} chosen={chosen?.name} timezone={timezone} />
+        )}
 
         {stored && (
           <StoredPanel
@@ -203,11 +213,56 @@ async function PolicyDetail({ params }: Pick<PageProps<"/[locale]/backups/[polic
             locale={locale}
             stored={stored}
             timezone={timezone}
+            database={chosen}
             policy={{ id: policy.id, name: policy.name, storage: policy.storages.map((s) => s.name).join(" + ") }}
           />
         )}
       </div>
     </>
+  );
+}
+
+/** A policy for all databases: what each has in storage. Picking one narrows the list of backups below to it. */
+function DatabasesPanel({
+  t,
+  href,
+  databases,
+  chosen,
+  timezone,
+}: {
+  t: Dict;
+  href: string;
+  databases: PolicyDatabaseRow[];
+  chosen?: string;
+  timezone: string;
+}) {
+  return (
+    <Panel title={t.backups.databasesTitle} action={databases.length > 0 ? <Pill>{databases.length}</Pill> : undefined}>
+      {databases.length === 0 ? (
+        <Empty>{t.backups.databasesEmpty}</Empty>
+      ) : (
+        <>
+          <p className="-mt-2 text-sm text-ink-3">{t.backups.databasesHint}</p>
+          <ul className="-mx-3 mt-2 max-h-96 overflow-y-auto">
+            {databases.map((row) => (
+              <RowLink key={row.name} href={`${href}?database=${encodeURIComponent(row.name)}#stored`}>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <bdi className={cx("code min-w-0 break-all", row.name === chosen ? "font-bold" : "font-semibold")}>{row.name}</bdi>
+                  <span className="text-sm text-ink-3">
+                    {row.last ? formatDateTime(t, row.last.createdAt, timezone) : t.backups.databaseNever}
+                  </span>
+                  {row.last && <span className="num text-sm text-ink-3">{formatBytes(row.last.size)}</span>}
+                  {row.count > 0 && <span className="text-sm text-ink-3">{fmt(t.backups.backupsStored, { n: row.count })}</span>}
+                  {row.state === "GONE" && <Pill tone="warn">{t.backups.databaseGone}</Pill>}
+                  {row.state === "LEFT_OUT" && <Pill>{t.backups.databaseLeftOut}</Pill>}
+                  {row.held && <Pill tone="warn">{t.backups.databaseHeld}</Pill>}
+                </div>
+              </RowLink>
+            ))}
+          </ul>
+        </>
+      )}
+    </Panel>
   );
 }
 
@@ -223,17 +278,41 @@ function StoredPanel({
   locale,
   stored,
   timezone,
+  database,
   policy,
 }: {
   t: Dict;
   locale: string;
   stored: StoredBackups;
   timezone: string;
+  /** Only this one's backups are listed. */
+  database?: PolicyDatabaseRow;
   policy: { id: string; name: string; storage: string };
 }) {
   const listed = stored.items.slice(0, LISTED);
+  const here = `/${locale}/backups/${policy.id}`;
   return (
+    <div id="stored" className="scroll-mt-6">
     <Panel title={t.backups.storedTitle} action={stored.items.length > 0 ? <CheckStorageButton policyId={policy.id} /> : undefined}>
+      {database && (
+        <Link href={here} className="press mb-4 inline-flex min-h-10 items-center gap-1.5 rounded-full bg-surface-2 ps-4 pe-3 text-sm font-semibold">
+          <bdi className="code">{database.name}</bdi>
+          <X aria-label={t.backups.showAllDatabases} className="size-4 text-ink-3" />
+        </Link>
+      )}
+      {database && database.state !== "COVERED" && (
+        <div className="mb-4 flex flex-wrap items-center gap-3 rounded-2xl bg-warn-soft px-4 py-3">
+          <div className="min-w-0 flex-1 basis-64">
+            <p className="font-semibold">{database.state === "GONE" ? t.backups.goneTitle : t.backups.databaseLeftOut}</p>
+            <p className="text-sm text-ink-2">
+              {database.state === "GONE"
+                ? fmt(t.backups.goneBody, isolate({ name: database.name, time: formatDateTime(t, database.missingSince!, timezone) }))
+                : fmt(t.backups.leftOutBody, isolate({ name: database.name }))}
+            </p>
+          </div>
+          <DropDatabaseButton policyId={policy.id} database={database.name} count={database.count} bytes={database.bytes} href={here} />
+        </div>
+      )}
       {stored.items.length === 0 ? (
         <Empty>{t.backups.storedEmpty}</Empty>
       ) : (
@@ -248,14 +327,21 @@ function StoredPanel({
               : t.backups.notCheckedYet}
           </p>
 
-          {stored.hold && (
-            <div className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-warn-soft px-4 py-3">
+          {stored.holds.map((hold) => (
+            <div key={hold.database ?? ""} className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-warn-soft px-4 py-3">
               <div className="min-w-0 flex-1 basis-64">
-                <p className="font-semibold">{t.backups.holdTitle}</p>
+                <p className="font-semibold">
+                  {hold.database !== null && (
+                    <>
+                      <bdi className="code">{hold.database}</bdi> ·{" "}
+                    </>
+                  )}
+                  {t.backups.holdTitle}
+                </p>
                 <p className="text-sm text-ink-2">{t.backups.holdBody}</p>
-                {stored.hold.jobId && (
+                {hold.jobId && (
                   <Link
-                    href={`/${locale}/history/${stored.hold.jobId}`}
+                    href={`/${locale}/history/${hold.jobId}`}
                     className="mt-1 inline-block text-sm font-semibold underline decoration-gold decoration-2 underline-offset-4"
                   >
                     {t.backups.holdOpen}
@@ -265,14 +351,16 @@ function StoredPanel({
               <ReleaseHoldButton
                 policyId={policy.id}
                 name={policy.name}
-                heldAt={stored.hold.at.getTime()}
-                count={stored.expiredCount}
-                bytes={stored.expiredBytes}
+                heldAt={hold.at.getTime()}
+                database={hold.database}
+                count={hold.expired.count}
+                bytes={hold.expired.bytes}
               />
             </div>
-          )}
+          ))}
 
-          {stored.expiredCount > 0 && !stored.hold && (
+          {/* Deleting is for the whole policy, so not while one database's backups are listed. */}
+          {stored.expiredCount > 0 && !database && (
             <div className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-warn-soft px-4 py-3">
               <div className="min-w-0 flex-1">
                 <p className="font-semibold">
@@ -299,6 +387,7 @@ function StoredPanel({
             {listed.map((item) => {
               const body = (
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  {item.database !== null && !database && <bdi className="code">{item.database}</bdi>}
                   <span className={item.expired || item.status === "MISSING" ? "text-ink-2" : "font-semibold"}>
                     {formatDateTime(t, item.createdAt, timezone)}
                   </span>
@@ -343,5 +432,6 @@ function StoredPanel({
         </>
       )}
     </Panel>
+    </div>
   );
 }

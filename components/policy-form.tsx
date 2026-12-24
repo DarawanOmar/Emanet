@@ -32,6 +32,13 @@ const TEST_ACCOUNT: Record<Exclude<SourceType, "DIRECTORY">, string> = {
     "CREATE USER 'emanet_test'@'localhost' IDENTIFIED BY 'a-long-password';\nGRANT ALL PRIVILEGES ON `emanet\\_test\\_%`.* TO 'emanet_test'@'localhost';",
   POSTGRES: "CREATE ROLE emanet_test LOGIN CREATEDB PASSWORD 'a-long-password';",
 };
+/** Makes an account that can read every database, and change nothing. */
+const ALL_ACCOUNT: Record<Exclude<SourceType, "DIRECTORY">, string> = {
+  MYSQL:
+    "CREATE USER 'emanet_backup'@'localhost' IDENTIFIED BY 'a-long-password';\nGRANT SELECT, SHOW VIEW, TRIGGER, EVENT, LOCK TABLES ON *.* TO 'emanet_backup'@'localhost';\n-- MySQL 8 (not MariaDB), for stored procedures:\nGRANT SHOW_ROUTINE ON *.* TO 'emanet_backup'@'localhost';",
+  POSTGRES: "-- PostgreSQL 14 or newer:\nCREATE ROLE emanet_backup LOGIN PASSWORD 'a-long-password';\nGRANT pg_read_all_data TO emanet_backup;",
+};
+const SCOPES = ["ONE", "ALL"] as const;
 const LEVELS = ["1", "6", "9"] as const;
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -172,16 +179,38 @@ export function PolicyForm({
                   error={errorFor("dbPort")}
                 />
               </div>
-              <Field
-                label={t.backups.dbName}
-                ltr
-                autoCapitalize="none"
-                spellCheck={false}
-                hint={database === "POSTGRES" ? t.backups.dbHintPostgres : t.backups.dbHint}
-                value={values.dbName}
-                onChange={(e) => set("dbName", e.target.value)}
-                error={errorFor("dbName")}
+              <Segmented
+                label={t.backups.scope}
+                value={values.allDatabases ? "ALL" : "ONE"}
+                options={SCOPES.map((scope) => ({ value: scope, label: t.backups.scopes[scope] }))}
+                onChange={(scope) => set("allDatabases", scope === "ALL")}
               />
+              {values.allDatabases ? (
+                <>
+                  <p className="px-1 text-sm text-ink-3">{t.backups.allHint}</p>
+                  <TextAreaField
+                    label={t.backups.dbExcludes}
+                    ltr
+                    spellCheck={false}
+                    placeholder={"test_*"}
+                    hint={t.backups.dbExcludesHint}
+                    value={values.dbExcludes}
+                    onChange={(e) => set("dbExcludes", e.target.value)}
+                    error={errorFor("dbExcludes")}
+                  />
+                </>
+              ) : (
+                <Field
+                  label={t.backups.dbName}
+                  ltr
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  hint={database === "POSTGRES" ? t.backups.dbHintPostgres : t.backups.dbHint}
+                  value={values.dbName}
+                  onChange={(e) => set("dbName", e.target.value)}
+                  error={errorFor("dbName")}
+                />
+              )}
               <Field
                 label={t.backups.dbUser}
                 ltr
@@ -202,6 +231,12 @@ export function PolicyForm({
                 onChange={(e) => set("dbPassword", e.target.value)}
                 error={errorFor("dbPassword")}
               />
+              {values.allDatabases && (
+                <div>
+                  <p className="mb-1.5 px-1 text-sm text-ink-3">{t.backups.allAccountHow}</p>
+                  <CodeBlock value={ALL_ACCOUNT[database]} label={t.backups.allAccountHow} multiline />
+                </div>
+              )}
             </>
           ) : (
             <>

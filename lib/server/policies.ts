@@ -4,7 +4,10 @@ import { checkSchedule, nextRuns, type Frequency } from "@/lib/schedule";
 import { TIER_DEFAULTS } from "@/lib/retention";
 import { nextTestAfter } from "@/lib/server/auto-test";
 import { backupCounts } from "@/lib/server/backup-count";
+import { MAX_EXCLUDES, usableName } from "@/lib/databases";
 import { MAX_STORAGES } from "@/lib/storages";
+import { excludesOf } from "@/lib/server/batches";
+import { savedSource } from "@/lib/server/source";
 import { openSecret, sealSecret } from "@/lib/server/crypto";
 import { db } from "@/lib/server/db";
 import type { Invalid } from "@/lib/server/storage";
@@ -33,6 +36,10 @@ export type PolicyInput = {
   /** Empty on edit: keep the saved one. */
   dbPassword: string;
   dbName: string;
+  /** Every database on the server, those made later too; dbName isn't used then. */
+  allDatabases: boolean;
+  /** Names or patterns (test_*) to leave out, one per line. */
+  dbExcludes: string;
   sourcePath: string;
   /** One glob pattern per line. */
   excludes: string;
@@ -58,8 +65,9 @@ export type PolicyInput = {
   testDbPassword: string;
 };
 
-type Checked = Omit<PolicyInput, "dbPort" | "excludes"> & {
+type Checked = Omit<PolicyInput, "dbPort" | "excludes" | "dbExcludes"> & {
   dbPort: number;
+  dbExcludes: string[];
   excludes: string[];
   cron: string;
 };
@@ -88,10 +96,14 @@ export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Inv
   const dbUser = raw.dbUser.trim();
   const dbName = raw.dbName.trim();
   const sourcePath = raw.sourcePath.trim().replace(/\/+$/, "");
-  const excludes = raw.excludes
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const lines = (text: string) =>
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  const excludes = lines(raw.excludes);
+  const allDatabases = database !== null && raw.allDatabases === true;
+  const dbExcludes = allDatabases ? [...new Set(lines(raw.dbExcludes))] : [];
 
   if (database) {
     if (!HOST.test(dbHost)) return { ok: false, error: "hostInvalid", field: "dbHost" };
@@ -100,7 +112,11 @@ export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Inv
     }
     if (!dbUser || dbUser.length > 80) return { ok: false, error: "dbUserRequired", field: "dbUser" };
     if (raw.dbPassword.length > 200) return { ok: false, error: "generic", field: "dbPassword" };
-    if (!DB_NAME[database].test(dbName)) return { ok: false, error: "dbNameInvalid", field: "dbName" };
+    if (allDatabases) {
+      if (dbExcludes.length > MAX_EXCLUDES || dbExcludes.some((line) => line.length > 64)) {
+        return { ok: false, error: "dbExcludesInvalid", field: "dbExcludes" };
+      }
+    } else if (!DB_NAME[database].test(dbName)) return { ok: false, error: "dbNameInvalid", field: "dbName" };
   } else {
     const segments = sourcePath.split("/");
     if (!sourcePath.startsWith("/") || sourcePath.length < 2 || sourcePath.length > 1024 || segments.includes("..")) {
@@ -153,7 +169,9 @@ export function checkPolicy(raw: PolicyInput): { ok: true; data: Checked } | Inv
       dbHost,
       dbPort,
       dbUser,
-      dbName,
+      dbName: allDatabases ? "" : dbName,
+      allDatabases,
+      dbExcludes,
       sourcePath,
       excludes,
       cron: schedule.cron,
@@ -186,7 +204,9 @@ function fields(data: Checked) {
     dbHost: database ? data.dbHost : null,
     dbPort: database ? data.dbPort : null,
     dbUser: database ? data.dbUser : null,
-    dbName: database ? data.dbName : null,
+    dbName: database && !data.allDatabases ? data.dbName : null,
+    allDatabases: data.allDatabases,
+    dbExcludes: data.dbExcludes,
     sourcePath: database ? null : data.sourcePath,
     excludes: database ? undefined : data.excludes,
     frequency: data.frequency,
@@ -268,7 +288,7 @@ export async function createPolicy(data: Checked) {
 export async function updatePolicy(id: string, data: Checked) {
   const current = await db.backupPolicy.findUnique({
     where: { id },
-    select: { paused: true, passphraseEnc: true, cron: true, timezone: true, testEvery: true, testDbUser: true, lastTestedAt: true },
+    select: { paused: true, passphraseEnc: true, allDatabases: true, dbName: true, cron: true, timezone: true, testEvery: true, testDbUser: true, lastTestedAt: true },
   });
   if (!current) return { ok: false as const, error: "notFound" as const };
   const missing = await targetsExist(data);
@@ -293,7 +313,61 @@ export async function updatePolicy(id: string, data: Checked) {
     },
     select: { id: true, name: true },
   });
+  if (data.allDatabases !== current.allDatabases || (current.dbName ?? "") !== data.dbName) await regroup(id, data);
+  if (data.testEvery !== current.testEvery && data.testEvery !== "OFF") {
+    for (const row of await db.policyDatabase.findMany({ where: { policyId: id }, select: { id: true, lastTestedAt: true } })) {
+      await db.policyDatabase.update({
+        where: { id: row.id },
+        data: { nextTestAt: row.lastTestedAt ? nextTestAfter(data.testEvery, row.lastTestedAt) : null },
+      });
+    }
+  }
   return { ok: true as const, policy, passphrase };
+}
+
+/**
+ * The policy went from one database to all, or back: its older backups go on
+ * counting with the new ones of the same database, hold included.
+ */
+async function regroup(policyId: string, data: Checked) {
+  if (data.allDatabases) {
+    await db.$transaction(async (tx) => {
+      const { cleanHoldAt, cleanHoldJobId } = await tx.backupPolicy.findUniqueOrThrow({
+        where: { id: policyId },
+        select: { cleanHoldAt: true, cleanHoldJobId: true },
+      });
+      const rows = await tx.artifact.findMany({ where: { policyId, database: null }, select: { id: true, jobId: true, source: true } });
+      const names = new Map<string, typeof rows>();
+      for (const row of rows) {
+        const source = savedSource(row.source);
+        if (!source || source.type === "DIRECTORY" || !usableName(source.name)) continue;
+        names.set(source.name, [...(names.get(source.name) ?? []), row]);
+      }
+      for (const [name, copies] of names) {
+        await tx.artifact.updateMany({ where: { id: { in: copies.map((row) => row.id) } }, data: { database: name } });
+        // The hold goes with the database whose backup was too small.
+        const held = !!cleanHoldAt && copies.some((row) => row.jobId === cleanHoldJobId);
+        const hold = held ? { cleanHoldAt, cleanHoldJobId } : {};
+        await tx.policyDatabase.upsert({
+          where: { policyId_name: { policyId, name } },
+          create: { policyId, name, lastSeenAt: new Date(), ...hold },
+          update: hold,
+        });
+        if (held) await tx.backupPolicy.update({ where: { id: policyId }, data: { cleanHoldAt: null, cleanHoldJobId: null } });
+      }
+    });
+    return;
+  }
+  if (!data.dbName) return;
+  await db.$transaction(async (tx) => {
+    const row = await tx.policyDatabase.findUnique({ where: { policyId_name: { policyId, name: data.dbName } } });
+    if (!row) return;
+    await tx.artifact.updateMany({ where: { policyId, database: data.dbName }, data: { database: null } });
+    if (row.cleanHoldAt) {
+      await tx.backupPolicy.update({ where: { id: policyId }, data: { cleanHoldAt: row.cleanHoldAt, cleanHoldJobId: row.cleanHoldJobId } });
+    }
+    await tx.policyDatabase.delete({ where: { id: row.id } });
+  });
 }
 
 const policySelect = {
@@ -304,6 +378,8 @@ const policySelect = {
   dbPort: true,
   dbUser: true,
   dbName: true,
+  allDatabases: true,
+  dbExcludes: true,
   dbPasswordEnc: true,
   sourcePath: true,
   excludes: true,
@@ -339,15 +415,16 @@ const policySelect = {
 type StorageRef = { id: string; name: string; bucket: string };
 
 /** Secrets become yes/no flags before anything reaches a screen. */
-function publicPolicy<T extends { dbPasswordEnc: string | null; passphraseEnc: string | null; testDbPasswordEnc: string | null; excludes: unknown; storage: StorageRef; extraStorages: Array<{ storage: StorageRef }> }>(
+function publicPolicy<T extends { dbPasswordEnc: string | null; passphraseEnc: string | null; testDbPasswordEnc: string | null; excludes: unknown; dbExcludes: unknown; storage: StorageRef; extraStorages: Array<{ storage: StorageRef }> }>(
   row: T,
 ) {
-  const { dbPasswordEnc, passphraseEnc, testDbPasswordEnc, excludes, extraStorages, ...rest } = row;
+  const { dbPasswordEnc, passphraseEnc, testDbPasswordEnc, excludes, dbExcludes, extraStorages, ...rest } = row;
   return {
     ...rest,
     /** Every storage its backups are kept in, the main one first. */
     storages: [row.storage, ...extraStorages.map((extra) => extra.storage)],
     excludes: Array.isArray(excludes) ? (excludes as string[]) : [],
+    dbExcludes: excludesOf(dbExcludes),
     hasDbPassword: !!dbPasswordEnc,
     hasTestDbPassword: !!testDbPasswordEnc,
     hasPassphrase: !!passphraseEnc,

@@ -1,5 +1,6 @@
 import { nextRuns } from "@/lib/schedule";
 import { backupCounts } from "@/lib/server/backup-count";
+import { effectiveStatus, withStatus } from "@/lib/server/batches";
 import { db } from "@/lib/server/db";
 import type { NotificationData } from "@/lib/server/emails";
 import { notify } from "@/lib/server/notifications";
@@ -24,8 +25,8 @@ export async function weeklySummary(to: Date, now = new Date()): Promise<Notific
   const finishedAt = { gte: new Date(to.getTime() - 7 * DAY_MS), lt: to };
   const [jobs, tests, stored, counts, alerts] = await Promise.all([
     db.job.findMany({
-      where: { kind: "BACKUP", status: { in: ["SUCCEEDED", "FAILED"] }, finishedAt },
-      select: { id: true, status: true, scheduledFor: true, policyId: true, policy: { select: { name: true } } },
+      where: { kind: { in: ["BACKUP", "LIST"] }, ...withStatus(["SUCCEEDED", "FAILED"]), finishedAt },
+      select: { id: true, status: true, batchStatus: true, scheduledFor: true, policyId: true, policy: { select: { name: true } } },
     }),
     db.job.groupBy({
       by: ["status"],
@@ -41,7 +42,7 @@ export async function weeklySummary(to: Date, now = new Date()): Promise<Notific
   const runs = new Map<string, { ok: boolean; name: string }>();
   for (const job of jobs) {
     const key = job.scheduledFor ? `${job.policyId} ${job.scheduledFor.toISOString()}` : job.id;
-    runs.set(key, { ok: job.status === "SUCCEEDED" || runs.get(key)?.ok === true, name: job.policy.name });
+    runs.set(key, { ok: effectiveStatus(job) === "SUCCEEDED" || runs.get(key)?.ok === true, name: job.policy.name });
   }
   const failed = [...runs.values()].filter((run) => !run.ok);
   const testsThat = (status: "SUCCEEDED" | "FAILED") => tests.find((row) => row.status === status)?._count._all ?? 0;

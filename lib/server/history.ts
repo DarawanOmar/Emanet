@@ -22,7 +22,7 @@ export async function pruneHistory(now = new Date()) {
   let jobs = 0;
   for (let batch = 0; batch < MAX_BATCHES; batch++) {
     const old = await db.job.findMany({
-      where: { createdAt: { lt: cutoff }, finishedAt: { lt: cutoff }, artifacts: { none: {} } },
+      where: { createdAt: { lt: cutoff }, finishedAt: { lt: cutoff }, artifacts: { none: {} }, children: { none: {} } },
       orderBy: { createdAt: "asc" },
       take: BATCH,
       select: { id: true },

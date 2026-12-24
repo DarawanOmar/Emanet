@@ -4,7 +4,7 @@ import { done, fail, type ActionResult, type Failure } from "@/lib/action-types"
 import { owner, refreshAll } from "@/lib/actions/guard";
 import { audit } from "@/lib/server/audit";
 import { db } from "@/lib/server/db";
-import { applyRetention, releaseHold } from "@/lib/server/retention";
+import { applyRetention, dropDatabase, releaseHold } from "@/lib/server/retention";
 import { checkPolicyBackups } from "@/lib/server/verify";
 
 /** Deletes a policy's expired backups now (the policy page's "Delete expired"). */
@@ -30,15 +30,35 @@ export async function deleteExpiredAction(
 }
 
 /** A backup far smaller than usual is fine after all: expired backups may be deleted again. */
-export async function releaseHoldAction(policyId: string, heldAt: number): Promise<ActionResult> {
+export async function releaseHoldAction(policyId: string, heldAt: number, database: string | null = null): Promise<ActionResult> {
   const { actor, ip } = await owner();
   const at = new Date(heldAt);
   if (Number.isNaN(at.getTime())) return fail("generic");
-  const name = await releaseHold(policyId, at);
+  const name = await releaseHold(policyId, at, database);
   if (name === null) return fail("notFound");
-  await audit({ actor, ip, action: "retention.release", target: { type: "policy", id: policyId, name } });
+  await audit({ actor, ip, action: "retention.release", target: { type: "policy", id: policyId, name }, details: database === null ? undefined : { database } });
   refreshAll();
   return done();
+}
+
+/** Deletes every backup of a database that is gone from the server, or left out by now. */
+export async function dropDatabaseAction(
+  policyId: string,
+  database: string,
+): Promise<ActionResult<{ deleted: number; freedBytes: number; failed: number; error: string | null }>> {
+  const { actor, ip } = await owner();
+  const result = await dropDatabase(policyId, database);
+  if (!result) return fail("databaseInUse");
+  const { deleted, freedBytes, failed, error } = result;
+  await audit({
+    actor,
+    ip,
+    action: "retention.drop",
+    target: { type: "policy", id: policyId, name: result.policyName },
+    details: { database, deleted, freedBytes, failed, error },
+  });
+  refreshAll();
+  return done({ deleted, freedBytes, failed, error });
 }
 
 /** Looks every backup of a policy up in storage now (the policy page's "Check storage"). */

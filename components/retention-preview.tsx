@@ -9,6 +9,9 @@ import type { RetentionSnapshot } from "@/lib/server/retention";
 import { Pill } from "@/components/parts";
 import { cx } from "@/components/ui";
 
+/** With many databases in one policy there can be thousands. */
+const LISTED = 200;
+
 /** What the rule in the form would keep and delete of the backups there are now, before it is saved. */
 export function RetentionPreview({
   rule,
@@ -44,9 +47,10 @@ export function RetentionPreview({
         )}
       </div>
       <ul tabIndex={0} aria-label={t.backups.previewTitle} className="mt-2 max-h-72 overflow-y-auto">
-        {items.map((item) => (
+        {items.slice(0, LISTED).map((item) => (
           <li key={item.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line py-2 text-sm">
             <span className={cx("flex min-w-0 flex-1 flex-wrap gap-x-3", item.goes && "text-ink-3")}>
+              {item.database !== null && <bdi className="code">{item.database}</bdi>}
               <span>{formatDateTime(t, item.createdAt, rule.timezone)}</span>
               <span className="num text-ink-3">{formatBytes(item.size)}</span>
             </span>
@@ -63,6 +67,9 @@ export function RetentionPreview({
             )}
           </li>
         ))}
+        {items.length > LISTED && (
+          <li className="border-t border-line py-2 text-sm text-ink-3">{fmt(t.backups.moreStored, { n: items.length - LISTED })}</li>
+        )}
       </ul>
     </div>
   );

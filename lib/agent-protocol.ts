@@ -174,7 +174,21 @@ export type RestoreJobSpec = {
   encryption: { passphrase: string } | null;
 };
 
-export type JobSpec = BackupJobSpec | RestoreJobSpec | CopyJobSpec;
+/** Policies for all databases of a server need agents from this version on. */
+export const ALL_DATABASES_MIN_AGENT = "0.9.0";
+
+/** Which databases are on the server? Each is then backed up by a BACKUP job of its own. `source.database` is empty. */
+export type ListJobSpec = {
+  id: string;
+  kind: "LIST";
+  policy: { id: string; name: string };
+  source: Extract<BackupSource, { type: "MYSQL" | "POSTGRES" }>;
+};
+
+/** POST /jobs/:id/databases: all of them but the system's own. The app leaves out what the policy excludes. */
+export type DatabasesRequest = { databases: string[] };
+
+export type JobSpec = BackupJobSpec | RestoreJobSpec | CopyJobSpec | ListJobSpec;
 
 export type ClaimResponse = { job: JobSpec | null };
 

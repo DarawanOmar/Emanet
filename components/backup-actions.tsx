@@ -4,10 +4,11 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { Check, ScanSearch, Trash2 } from "lucide-react";
-import { checkBackupsAction, deleteExpiredAction, releaseHoldAction } from "@/lib/actions/backups";
+import { checkBackupsAction, deleteExpiredAction, dropDatabaseAction, releaseHoldAction } from "@/lib/actions/backups";
 import { formatBytes } from "@/lib/format";
 import { fmt, isolate } from "@/lib/i18n/config";
 import { useI18n } from "@/lib/i18n/client";
+import type { Dict } from "@/lib/i18n/dictionaries/en";
 import { errorText, haptic, run } from "@/components/app-events";
 import { ConfirmSheet } from "@/components/confirm-sheet";
 import { Button } from "@/components/ui";
@@ -47,12 +48,15 @@ export function ReleaseHoldButton({
   policyId,
   name,
   heldAt,
+  database = null,
   count,
   bytes,
 }: {
   policyId: string;
   name: string;
   heldAt: number;
+  /** Which one, for a policy that backs up all databases. */
+  database?: string | null;
   count: number;
   bytes: number;
 }) {
@@ -70,10 +74,45 @@ export function ReleaseHoldButton({
         open={open}
         onOpenChange={setOpen}
         title={t.backups.holdReleaseTitle}
-        body={fmt(t.backups.holdReleaseBody, isolate({ name, n: count, size: formatBytes(bytes) }))}
+        body={fmt(t.backups.holdReleaseBody, isolate({ name: database ?? name, n: count, size: formatBytes(bytes) }))}
         confirmLabel={t.backups.holdRelease}
-        action={() => releaseHoldAction(policyId, heldAt)}
+        action={() => releaseHoldAction(policyId, heldAt, database)}
         onDone={() => router.refresh()}
+      />
+    </>
+  );
+}
+
+function sayDeleted(t: Dict, { deleted, freedBytes, failed, error }: { deleted: number; freedBytes: number; failed: number; error: string | null }) {
+  if (failed > 0) toast.error(fmt(t.backups.deletedPartly, isolate({ n: deleted, failed, message: error ?? "" })));
+  else toast.success(fmt(t.backups.deletedExpired, isolate({ n: deleted, size: formatBytes(freedBytes) })));
+}
+
+/** Deletes every backup of a database that is gone from the server, or left out by now. */
+export function DropDatabaseButton({ policyId, database, count, bytes, href }: { policyId: string; database: string; count: number; bytes: number; href: string }) {
+  const { t } = useI18n();
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+
+  return (
+    <>
+      <Button variant="danger" size="sm" onClick={() => setOpen(true)}>
+        <Trash2 aria-hidden className="size-4" />
+        {t.backups.dropDatabase}
+      </Button>
+      <ConfirmSheet
+        open={open}
+        onOpenChange={setOpen}
+        title={t.backups.dropTitle}
+        body={fmt(t.backups.dropBody, isolate({ n: count, name: database, size: formatBytes(bytes) }))}
+        confirmLabel={t.backups.dropDatabase}
+        action={async () => {
+          const result = await dropDatabaseAction(policyId, database);
+          if (result.ok) sayDeleted(t, result.data);
+          return result;
+        }}
+        // Its own page is empty now.
+        onDone={() => router.push(href)}
       />
     </>
   );
@@ -111,14 +150,7 @@ export function DeleteExpiredButton({
         confirmLabel={t.backups.deleteExpired}
         action={async () => {
           const result = await deleteExpiredAction(policyId);
-          if (result.ok) {
-            const { deleted, freedBytes, failed, error } = result.data;
-            if (failed > 0) {
-              toast.error(fmt(t.backups.deletedPartly, isolate({ n: deleted, failed, message: error ?? "" })));
-            } else {
-              toast.success(fmt(t.backups.deletedExpired, isolate({ n: deleted, size: formatBytes(freedBytes) })));
-            }
-          }
+          if (result.ok) sayDeleted(t, result.data);
           return result;
         }}
         onDone={() => router.refresh()}

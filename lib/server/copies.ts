@@ -1,6 +1,8 @@
 import { COPY_MIN_AGENT, versionAtLeast, type CopyJobSpec } from "@/lib/agent-protocol";
+import { withDatabases } from "@/lib/databases";
 import { db } from "@/lib/server/db";
 import { ACTIVE_STATUSES } from "@/lib/server/jobs";
+import { newestBackups } from "@/lib/server/newest";
 import { ONLINE_WINDOW_MS } from "@/lib/server/overview";
 import { downloadFor } from "@/lib/server/restore";
 
@@ -16,8 +18,8 @@ const COPY_ATTEMPTS = 3;
 /** Wait after the 1st and the 2nd failed copy. */
 const COPY_DELAYS_MS = [15 * 60_000, 2 * 60 * 60_000];
 
-/** The newest backup of each policy with extra storages, and which of its storages have no copy of it. */
-async function newestBackups() {
+/** The newest backup of each policy with extra storages (of each database, if it has them all), and which of its storages have no copy of it. */
+async function lackingCopies() {
   const storage = { select: { id: true, name: true, status: true } } as const;
   const policies = await db.backupPolicy.findMany({
     where: { paused: false, extraStorages: { some: {} } },
@@ -36,21 +38,15 @@ async function newestBackups() {
           jobs: { where: { status: { in: [...ACTIVE_STATUSES] } }, take: 1, select: { id: true } },
         },
       },
-      artifacts: {
-        where: { status: "VERIFIED", jobId: { not: null } },
-        orderBy: { createdAt: "desc" },
-        take: 1,
-        select: { jobId: true, createdAt: true, job: { select: { cancelRequested: true } } },
-      },
     },
   });
-  const jobIds = policies.flatMap((policy) => policy.artifacts.map((row) => row.jobId!));
+  const backups = (await newestBackups(policies.map((policy) => policy.id))).filter((backup) => backup.jobId);
   const copies = await db.artifact.findMany({
-    where: { jobId: { in: jobIds } },
-    select: { id: true, jobId: true, storageId: true, status: true, storage: { select: { status: true } } },
+    where: { jobId: { in: backups.map((backup) => backup.jobId!) } },
+    select: { id: true, jobId: true, storageId: true, status: true, storage: { select: { status: true } }, job: { select: { cancelRequested: true } } },
   });
-  return policies.flatMap(({ artifacts: [newest], ...policy }) => {
-    if (!newest) return [];
+  return backups.flatMap((newest) => {
+    const policy = policies.find((row) => row.id === newest.policyId)!;
     const mine = copies.filter((copy) => copy.jobId === newest.jobId);
     // A copy that arrived damaged, was never confirmed, or is gone from storage is made again.
     const lacking = [policy.storage, ...policy.extraStorages.map((extra) => extra.storage)].filter(
@@ -63,25 +59,32 @@ async function newestBackups() {
 /** For the overview: policies whose newest backup has been without one of its copies for longer than this. */
 const LATE_MS = 6 * 60 * 60_000;
 export async function lateCopies(now = new Date()) {
-  return (await newestBackups())
-    .filter(({ newest, lacking }) => lacking.length > 0 && now.getTime() - newest.createdAt.getTime() > LATE_MS)
-    .map(({ policy, lacking }) => ({ id: policy.id, name: policy.name, storage: lacking.map((storage) => storage.name).join(", ") }));
+  const late = (await lackingCopies()).filter(({ newest, lacking }) => lacking.length > 0 && now.getTime() - newest.createdAt.getTime() > LATE_MS);
+  return [...new Set(late.map(({ policy }) => policy))].map((policy) => {
+    const mine = late.filter((row) => row.policy === policy);
+    return {
+      id: policy.id,
+      name: withDatabases(policy.name, mine.map(({ newest }) => newest.database)),
+      storage: [...new Set(mine.flatMap(({ lacking }) => lacking.map((storage) => storage.name)))].join(", "),
+    };
+  });
 }
 
 /** The worker's step: queues the copies that are lacking, one per idle server. */
 export async function queueMissingCopies(now = new Date()) {
   const taken = new Set<string>();
   let queued = 0;
-  for (const { policy, newest, copies, lacking } of await newestBackups()) {
+  for (const { policy, newest, copies, lacking } of await lackingCopies()) {
     const { server } = policy;
     if (
+      lacking.length === 0 ||
       taken.has(server.id) ||
       server.jobs.length > 0 ||
       server.credentials.length === 0 ||
       !server.lastSeenAt ||
       now.getTime() - server.lastSeenAt.getTime() > ONLINE_WINDOW_MS ||
       !versionAtLeast(server.agentVersion, COPY_MIN_AGENT) ||
-      newest.job?.cancelRequested // the owner stopped it: the next backup goes to all of them again
+      copies.some((copy) => copy.job?.cancelRequested) // the owner stopped it: the next backup goes to all of them again
     ) {
       continue;
     }
@@ -101,7 +104,7 @@ export async function queueMissingCopies(now = new Date()) {
         now,
       );
       if (!attempt) continue; // the next storage may still get its copy
-      if (await enqueueCopy({ policyId: policy.id, serverId: server.id, artifactId: from.id, target, attempt })) {
+      if (await enqueueCopy({ policyId: policy.id, serverId: server.id, database: newest.database, artifactId: from.id, target, attempt })) {
         queued++;
         taken.add(server.id);
       }
@@ -120,7 +123,7 @@ function nextAttempt(last: { status: string; attempt: number; finishedAt: Date |
   return last.attempt + 1;
 }
 
-async function enqueueCopy(options: { policyId: string; serverId: string; artifactId: string; target: { id: string; name: string }; attempt: number }) {
+async function enqueueCopy(options: { policyId: string; serverId: string; database: string | null; artifactId: string; target: { id: string; name: string }; attempt: number }) {
   return db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM BackupPolicy WHERE id = ${options.policyId} FOR UPDATE`;
     const active = await tx.job.count({ where: { policyId: options.policyId, status: { in: [...ACTIVE_STATUSES] } } });
@@ -131,6 +134,7 @@ async function enqueueCopy(options: { policyId: string; serverId: string; artifa
         trigger: "SCHEDULE",
         policyId: options.policyId,
         serverId: options.serverId,
+        database: options.database,
         sourceArtifactId: options.artifactId,
         storageIds: [options.target.id],
         attempt: options.attempt,

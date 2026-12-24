@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  ALL_DATABASES_MIN_AGENT,
   COPY_MIN_AGENT,
   DRIVE_MIN_AGENT,
   MAX_PART_SIZE,
@@ -17,6 +18,8 @@ import {
   type UploadRequest,
 } from "@/lib/agent-protocol";
 import type { Artifact, JobKind, JobStage, JobStatus, JobTrigger, Prisma, StorageConnection } from "@/lib/generated/prisma/client";
+import { withDatabases } from "@/lib/databases";
+import { cancelBatch, closeBatch, effectiveStatus, withStatus } from "@/lib/server/batches";
 import { openSecret } from "@/lib/server/crypto";
 import { db } from "@/lib/server/db";
 import { filesFor, type Seen, type StorageFiles, type StoredFile } from "@/lib/server/files";
@@ -79,12 +82,14 @@ export async function logJob(jobId: string, lines: LogLine[]) {
 
 export type EnqueueResult =
   | { ok: true; jobId: string }
-  | { ok: false; error: "notFound" | "jobActive" | "agentNotConnected" | "agentTooOldPostgres" | "agentTooOldDrive"; activeJobId?: string };
+  | { ok: false; error: "notFound" | "jobActive" | "agentNotConnected" | "agentTooOldPostgres" | "agentTooOldDrive" | "agentTooOldAll"; activeJobId?: string };
 
 /**
  * Queues a backup of a policy. Refused while another run of the same policy
  * is queued or running, so runs never overlap (the policy row is locked
- * while this is decided).
+ * while this is decided). For a policy that backs up all databases this is the
+ * LIST run, which queues the backups (batches.ts); `database` tries one of
+ * those again, while the others may still be going.
  */
 export async function enqueueBackup(
   policyId: string,
@@ -96,6 +101,7 @@ export async function enqueueBackup(
     runAfter?: Date;
     /** Refuse when no agent is connected to the server (runs started by hand). */
     requireAgent?: boolean;
+    database?: { name: string; parentId: string | null };
   },
 ): Promise<EnqueueResult> {
   return db.$transaction(async (tx) => {
@@ -106,12 +112,13 @@ export async function enqueueBackup(
       select: {
         serverId: true,
         sourceType: true,
+        allDatabases: true,
         storage: { select: { provider: true } },
         server: { select: { agentVersion: true, _count: { select: { credentials: { where: { revokedAt: null } } } } } },
       },
     });
     const active = await tx.job.findFirst({
-      where: { policyId, status: { in: [...ACTIVE_STATUSES] } },
+      where: { policyId, status: { in: [...ACTIVE_STATUSES] }, ...(options.database ? { database: options.database.name } : {}) },
       select: { id: true },
     });
     if (active) return { ok: false, error: "jobActive", activeJobId: active.id };
@@ -122,11 +129,17 @@ export async function enqueueBackup(
     if (options.requireAgent && policy.storage.provider === "GDRIVE" && !versionAtLeast(policy.server.agentVersion, DRIVE_MIN_AGENT)) {
       return { ok: false, error: "agentTooOldDrive" };
     }
+    const all = policy.allDatabases && !options.database;
+    if (options.requireAgent && all && !versionAtLeast(policy.server.agentVersion, ALL_DATABASES_MIN_AGENT)) {
+      return { ok: false, error: "agentTooOldAll" };
+    }
 
     const attempt = options.attempt ?? 1;
     const job = await tx.job.create({
       data: {
-        kind: "BACKUP",
+        kind: all ? "LIST" : "BACKUP",
+        database: options.database?.name,
+        parentId: options.database?.parentId,
         trigger: options.trigger,
         policyId,
         serverId: policy.serverId,
@@ -145,6 +158,10 @@ export async function enqueueBackup(
           ? `Queued: attempt ${attempt}, after the previous one failed.`
           : "Queued by the schedule.";
     await tx.jobEvent.create({ data: { jobId: job.id, message: `${why} Waiting for the agent to pick it up.` } });
+    // Had it just been closed as failed, it goes on.
+    if (options.database?.parentId) {
+      await tx.job.updateMany({ where: { id: options.database.parentId, kind: "LIST" }, data: { batchStatus: "RUNNING", finishedAt: null } });
+    }
     return { ok: true, jobId: job.id };
   });
 }
@@ -154,8 +171,12 @@ export async function enqueueBackup(
  * and the agent stops at its next report (within seconds).
  */
 export async function cancelJob(jobId: string): Promise<{ ok: true; policyName: string } | { ok: false; error: "notFound" | "jobFinished" }> {
-  const job = await db.job.findUnique({ where: { id: jobId }, select: { status: true, policy: { select: { name: true } } } });
+  const job = await db.job.findUnique({ where: { id: jobId }, select: { status: true, batchStatus: true, parentId: true, policy: { select: { name: true } } } });
   if (!job) return { ok: false, error: "notFound" };
+  if (job.batchStatus === "RUNNING") {
+    await cancelBatch(jobId);
+    return { ok: true, policyName: job.policy.name };
+  }
   const now = new Date();
   const queued = await db.job.updateMany({
     where: { id: jobId, status: "QUEUED" },
@@ -163,6 +184,7 @@ export async function cancelJob(jobId: string): Promise<{ ok: true; policyName: 
   });
   if (queued.count === 1) {
     await logJob(jobId, [{ level: "WARN", message: "Cancelled before the agent picked it up." }]);
+    if (job.parentId) await closeBatch(job.parentId);
     return { ok: true, policyName: job.policy.name };
   }
   const running = await db.job.updateMany({ where: { id: jobId, status: "RUNNING" }, data: { cancelRequested: true } });
@@ -199,7 +221,17 @@ export async function finishFailed(
 
   const job = await db.job.findUniqueOrThrow({
     where: { id: jobId },
-    select: { kind: true, trigger: true, attempt: true, maxAttempts: true, policyId: true, scheduledFor: true, stage: true },
+    select: {
+      kind: true,
+      trigger: true,
+      attempt: true,
+      maxAttempts: true,
+      policyId: true,
+      scheduledFor: true,
+      stage: true,
+      database: true,
+      parentId: true,
+    },
   });
   // The agent usually logged the same error just before reporting it: say it once.
   const last = await db.jobEvent.findFirst({ where: { jobId }, orderBy: { id: "desc" }, select: { message: true } });
@@ -208,11 +240,12 @@ export async function finishFailed(
     await logJob(jobId, [{ level: outcome.canceled ? "WARN" : "ERROR", message: line, stage: job.stage ?? undefined }]);
   }
   await dropUploads(jobId);
-  if (job.kind === "BACKUP") {
+  const backup = job.kind === "BACKUP" || job.kind === "LIST";
+  if (backup) {
     await db.backupPolicy.update({ where: { id: job.policyId }, data: { lastRunAt: now } }).catch(() => undefined);
   }
 
-  const retry = !outcome.canceled && outcome.retryable !== false && job.kind === "BACKUP" && job.attempt < job.maxAttempts;
+  const retry = !outcome.canceled && outcome.retryable !== false && backup && job.attempt < job.maxAttempts;
   if (retry) {
     const delay = RETRY_DELAYS_MS[Math.min(job.attempt - 1, RETRY_DELAYS_MS.length - 1)];
     const next = await enqueueBackup(job.policyId, {
@@ -220,6 +253,7 @@ export async function finishFailed(
       attempt: job.attempt + 1,
       runAfter: new Date(now.getTime() + delay),
       scheduledFor: job.scheduledFor ?? undefined,
+      database: job.database ? { name: job.database, parentId: job.parentId } : undefined,
     });
     if (next.ok) {
       await logJob(jobId, [
@@ -228,14 +262,20 @@ export async function finishFailed(
       return; // the alert waits for the last attempt
     }
   }
-  if (outcome.canceled) return;
+  if (outcome.canceled) {
+    if (job.parentId) await closeBatch(job.parentId);
+    return;
+  }
   if (job.kind === "RESTORE" && job.trigger === "SCHEDULE" && job.attempt < job.maxAttempts) {
+    const nextTestAt = new Date(now.getTime() + TEST_AGAIN_MS);
+    if (job.database) await db.policyDatabase.updateMany({ where: { policyId: job.policyId, name: job.database }, data: { nextTestAt } });
+    // With all databases, the policy's own date is when the first of them is due (auto-test.ts).
     await db.backupPolicy.updateMany({
-      where: { id: job.policyId, testEvery: { not: "OFF" } },
-      data: { nextTestAt: new Date(now.getTime() + TEST_AGAIN_MS) },
+      where: { id: job.policyId, testEvery: { not: "OFF" }, ...(job.database ? { nextTestAt: { gt: nextTestAt } } : {}) },
+      data: { nextTestAt },
     });
   }
-  if (job.kind === "BACKUP") await notifyRun(jobId, "BACKUP_FAILED");
+  if (backup) await notifyRun(jobId, "BACKUP_FAILED");
   else if (job.kind === "RESTORE") await notifyRestore(jobId, "RESTORE_FAILED");
   // A copy that failed is queued again by the worker (copies.ts); the alert waits for its last attempt.
   else if (job.attempt >= job.maxAttempts) await notifyCopyFailed(jobId);
@@ -283,13 +323,13 @@ async function closeWithOneCopy(jobId: string, error: string, canceled: boolean)
 async function notifyCopyFailed(jobId: string) {
   const job = await db.job.findUnique({
     where: { id: jobId },
-    select: { attempt: true, error: true, finishedAt: true, storageIds: true, policy: { select: { name: true } }, server: { select: { name: true } } },
+    select: { attempt: true, error: true, finishedAt: true, storageIds: true, database: true, policy: { select: { name: true } }, server: { select: { name: true } } },
   });
   const target = await db.storageConnection.findUnique({ where: { id: storageIdsOf(job?.storageIds)[0] ?? "" }, select: { name: true } });
   if (!job || !target) return;
   await notify("COPY_FAILED", {
     jobId,
-    policyName: job.policy.name,
+    policyName: withDatabases(job.policy.name, [job.database]),
     serverName: job.server.name,
     storageName: target.name,
     attempts: job.attempt,
@@ -314,6 +354,7 @@ export async function notifyRestore(jobId: string, kind: "RESTORE_FAILED" | "RES
       safetyCopy: true,
       error: true,
       finishedAt: true,
+      database: true,
       policy: { select: { name: true } },
       server: { select: { name: true } },
     },
@@ -324,7 +365,7 @@ export async function notifyRestore(jobId: string, kind: "RESTORE_FAILED" | "RES
   await notify(kind, {
     jobId,
     auto,
-    policyName: job.policy.name,
+    policyName: withDatabases(job.policy.name, [job.database]),
     serverName: job.server.name,
     mode: job.restoreMode ?? "NEW_TARGET",
     target: job.restoreTarget ?? "",
@@ -334,7 +375,7 @@ export async function notifyRestore(jobId: string, kind: "RESTORE_FAILED" | "RES
   });
 }
 
-/** Queues the alerts about a finished run (sent if their switches are on). */
+/** Queues the alerts about a finished run (sent if their switches are on). Those of one LIST run share an alert, when the last has ended. */
 async function notifyRun(jobId: string, kind: "BACKUP_FAILED" | "BACKUP_SUCCEEDED") {
   const job = await db.job.findUnique({
     where: { id: jobId },
@@ -343,6 +384,8 @@ async function notifyRun(jobId: string, kind: "BACKUP_FAILED" | "BACKUP_SUCCEEDE
       error: true,
       claimedAt: true,
       finishedAt: true,
+      parentId: true,
+      database: true,
       policy: { select: { id: true, name: true } },
       server: { select: { name: true } },
       artifacts: { orderBy: { status: "asc" }, take: 1, select: { size: true } },
@@ -350,7 +393,8 @@ async function notifyRun(jobId: string, kind: "BACKUP_FAILED" | "BACKUP_SUCCEEDE
   });
   if (!job) return;
   const at = (job.finishedAt ?? new Date()).toISOString();
-  if (kind === "BACKUP_FAILED") {
+  if (job.parentId) await closeBatch(job.parentId);
+  else if (kind === "BACKUP_FAILED") {
     await notify("BACKUP_FAILED", {
       jobId,
       policyId: job.policy.id,
@@ -369,8 +413,8 @@ async function notifyRun(jobId: string, kind: "BACKUP_FAILED" | "BACKUP_SUCCEEDE
       durationMs: job.claimedAt && job.finishedAt ? job.finishedAt.getTime() - job.claimedAt.getTime() : null,
       at,
     });
-    await checkBackupSize(jobId);
   }
+  if (kind === "BACKUP_SUCCEEDED") await checkBackupSize(jobId);
 }
 
 /**
@@ -419,6 +463,7 @@ export async function backupSpecFor(jobId: string): Promise<BackupJobSpec> {
     select: {
       id: true,
       attempt: true,
+      database: true,
       policy: {
         select: {
           id: true,
@@ -448,13 +493,16 @@ export async function backupSpecFor(jobId: string): Promise<BackupJobSpec> {
       { level: "WARN", message: `This server's agent uploads to one storage only; ${COPY_MIN_AGENT} or newer is needed for more. Copies for ${extra.map((storage) => storage.name).join(", ")} are made once the agent has updated.` },
     ]);
   }
+  // The one database this run is for, when the policy backs up all of them.
+  const name = job.database ?? p.dbName;
+  if (p.sourceType !== "DIRECTORY" && !name) throw new Error("The policy now backs up all databases; this run was queued before that.");
   if (p.encrypt && !p.passphraseEnc) throw new Error("The policy encrypts, but it has no passphrase.");
-  await db.job.update({ where: { id: jobId }, data: { source: sourceOf(p), encrypt: p.encrypt, storageIds: storages.map((storage) => storage.id) } });
+  await db.job.update({ where: { id: jobId }, data: { source: sourceOf({ ...p, dbName: name }), encrypt: p.encrypt, storageIds: storages.map((storage) => storage.id) } });
   const database = () => ({
     host: p.dbHost ?? "127.0.0.1",
     user: p.dbUser ?? "",
     password: p.dbPasswordEnc ? openSecret(p.dbPasswordEnc) : "",
-    database: p.dbName ?? "",
+    database: name ?? "",
   });
   return {
     id: job.id,
@@ -485,6 +533,7 @@ type RunningJob = {
   policyId: string;
   serverId: string;
   source: Prisma.JsonValue;
+  database: string | null;
   encrypt: boolean | null;
   storageIds: Prisma.JsonValue;
   sourceArtifact: Artifact | null;
@@ -493,7 +542,7 @@ type RunningJob = {
 async function runningJobOf(serverId: string, jobId: string): Promise<RunningJob | JobFailure> {
   const job = await db.job.findFirst({
     where: { id: jobId, serverId },
-    select: { id: true, kind: true, status: true, cancelRequested: true, policyId: true, serverId: true, source: true, encrypt: true, storageIds: true, sourceArtifact: true },
+    select: { id: true, kind: true, status: true, cancelRequested: true, policyId: true, serverId: true, source: true, database: true, encrypt: true, storageIds: true, sourceArtifact: true },
   });
   if (!job) return refuse(404, "jobNotFound", "No such job for this server.");
   return job;
@@ -556,10 +605,10 @@ async function uploadTarget(job: RunningJob, storageId: unknown) {
   return id && madeBy ? { storageId: id, madeBy } : null;
 }
 
-/** <prefix><server>/<policy>/20261209T020000Z-<job>.sql.gz.enc */
-function objectKeyFor(prefix: string, server: { id: string; name: string }, policy: { id: string; name: string }, jobId: string, format: string, madeAt: Date) {
+/** <prefix><server>/<policy>/20261209T020000Z-<job>.sql.gz.enc, with a folder per database for a policy that has them all */
+function objectKeyFor(prefix: string, server: { id: string; name: string }, policy: { id: string; name: string }, database: string | null, jobId: string, format: string, madeAt: Date) {
   const stamp = madeAt.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-  return `${prefix}${slug(server.name, server.id)}/${slug(policy.name, policy.id)}/${stamp}-${jobId.slice(-8)}.${format}`;
+  return `${prefix}${slug(server.name, server.id)}/${slug(policy.name, policy.id)}/${database ? `${slug(database, "database")}/` : ""}${stamp}-${jobId.slice(-8)}.${format}`;
 }
 
 function checkUpload(body: UploadRequest, policy: { sourceType: string; encrypt: boolean }): string | null {
@@ -590,7 +639,7 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
   const job = await runningJobOf(serverId, jobId);
   if ("ok" in job) return job;
   if (job.status !== "RUNNING") return refuse(409, "jobNotRunning", "This job is no longer running.");
-  if (job.kind === "RESTORE") return refuse(409, "notBackup", "Only a backup uploads a file.");
+  if (job.kind === "RESTORE" || job.kind === "LIST") return refuse(409, "notBackup", "Only a backup uploads a file.");
   const original = job.kind === "COPY" ? job.sourceArtifact : null;
   if (job.kind === "COPY" && original?.status !== "VERIFIED") return refuse(409, "backupUnavailable", "The backup to copy is no longer available.");
   const target = await uploadTarget(job, body?.storageId);
@@ -608,6 +657,7 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
   });
   // As it was when the run started: the policy may have been edited since.
   const source = savedSource((original ?? job).source);
+  const { database } = original ?? job;
   const folder = original ? original.format.startsWith("tar") : (source?.type ?? policy.sourceType) === "DIRECTORY";
   const invalid = checkUpload(body, { sourceType: folder ? "DIRECTORY" : "MYSQL", encrypt: original?.encrypted ?? job.encrypt ?? policy.encrypt });
   if (invalid) return refuse(400, "uploadInvalid", invalid);
@@ -638,7 +688,7 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
     } else {
       // Every copy carries the time of the backup itself: that decides how long it is kept.
       const createdAt = original?.createdAt ?? copies[0]?.createdAt ?? new Date();
-      const objectKey = objectKeyFor(storage.prefix, policy.server, policy, target.madeBy, body.format, createdAt);
+      const objectKey = objectKeyFor(storage.prefix, policy.server, policy, database, target.madeBy, body.format, createdAt);
       const created = await files.begin({
         objectKey,
         size: body.size,
@@ -654,6 +704,7 @@ export async function startUpload(serverId: string, jobId: string, body: UploadR
           policyId: policy.id,
           storageId: storage.id,
           source: source ?? undefined,
+          database,
           objectKey,
           uploadId: created.uploadId,
           versionId: created.versionId,
@@ -724,7 +775,7 @@ async function lookAt(files: StorageFiles, file: StoredFile, expected: boolean):
 export async function completeUpload(serverId: string, jobId: string, body: CompleteRequest) {
   const job = await runningJobOf(serverId, jobId);
   if ("ok" in job) return job;
-  if (job.kind === "RESTORE") return refuse(409, "notBackup", "Only a backup uploads a file.");
+  if (job.kind === "RESTORE" || job.kind === "LIST") return refuse(409, "notBackup", "Only a backup uploads a file.");
   const target = await uploadTarget(job, body?.storageId);
   if (!target) return refuse(400, "storageInvalid", "This job doesn't upload to that storage.");
   const artifact = await db.artifact.findUnique({
@@ -921,6 +972,12 @@ const jobListSelect = {
   finishedAt: true,
   createdAt: true,
   restoreMode: true,
+  database: true,
+  batchStatus: true,
+  children: {
+    orderBy: { createdAt: "asc" },
+    select: { id: true, database: true, status: true, error: true, artifacts: { where: { status: "VERIFIED" }, take: 1, select: { size: true } } },
+  },
   policy: { select: { id: true, name: true, sourceType: true, encrypt: true } },
   server: { select: { id: true, name: true } },
   artifacts: { orderBy: { createdAt: "asc" }, select: { size: true, status: true, encrypted: true } },
@@ -929,15 +986,37 @@ const jobListSelect = {
 type RawJob = Prisma.JobGetPayload<{ select: typeof jobListSelect }>;
 
 /** BigInts become numbers before anything reaches a screen. */
-function publicJob({ artifacts, ...row }: RawJob) {
+function publicJob({ artifacts, children, ...row }: RawJob) {
   const artifact = bestOf(artifacts);
   return {
     ...row,
+    status: effectiveStatus(row),
+    batch: batchOf(row, children),
     bytesDone: Number(row.bytesDone),
     bytesTotal: row.bytesTotal === null ? null : Number(row.bytesTotal),
     artifact: artifact ? { ...artifact, size: Number(artifact.size) } : null,
   };
 }
+
+/** A LIST run's backups: the last attempt of each database, and what they add up to. Null for any other run. */
+function batchOf(row: { batchStatus: JobStatus | null }, children: RawJob["children"]) {
+  if (!row.batchStatus) return null;
+  const items = [...new Map(children.map((job) => [job.database ?? "", job])).values()].map(({ artifacts, ...job }) => ({
+    ...job,
+    size: artifacts[0] ? Number(artifacts[0].size) : null,
+  }));
+  const count = (statuses: JobStatus[]) => items.filter((item) => statuses.includes(item.status)).length;
+  return {
+    items,
+    total: items.length,
+    done: count(["SUCCEEDED", "FAILED", "CANCELED"]),
+    succeeded: count(["SUCCEEDED"]),
+    failed: count(["FAILED"]),
+    bytes: items.reduce((sum, item) => sum + (item.size ?? 0), 0),
+  };
+}
+
+export type Batch = NonNullable<ReturnType<typeof batchOf>>;
 
 /** The copy that stands for the backup: a verified one, if there is any. */
 const bestOf = <T extends { status: string }>(copies: T[]): T | undefined => copies.find((copy) => copy.status === "VERIFIED") ?? copies[0];
@@ -947,13 +1026,14 @@ export type JobRow = ReturnType<typeof publicJob>;
 export const JOB_FILTERS = ["all", "active", "succeeded", "failed", "restores"] as const;
 export type JobFilter = (typeof JOB_FILTERS)[number];
 
-const FILTER_WHERE: Record<JobFilter, Prisma.JobWhereInput> = {
-  all: {},
-  active: { status: { in: [...ACTIVE_STATUSES] } },
-  succeeded: { status: "SUCCEEDED" },
-  failed: { status: { in: ["FAILED", "CANCELED"] } },
+const filterWhere = (): Record<JobFilter, Prisma.JobWhereInput> => ({
+  // The backups of a LIST run are on that run's page.
+  all: { parentId: null },
+  active: withStatus(["QUEUED", "RUNNING"]),
+  succeeded: withStatus(["SUCCEEDED"]),
+  failed: withStatus(["FAILED", "CANCELED"]),
   restores: { kind: "RESTORE" },
-};
+});
 
 /** Newest first. `before` is the id of the last row already shown. */
 export async function listJobs(options: {
@@ -966,7 +1046,7 @@ export async function listJobs(options: {
   const take = options.take ?? 30;
   const rows = await db.job.findMany({
     where: {
-      ...FILTER_WHERE[options.filter ?? "all"],
+      ...filterWhere()[options.filter ?? "all"],
       ...(options.policyId ? { policyId: options.policyId } : {}),
       ...(options.serverId ? { serverId: options.serverId } : {}),
     },
@@ -981,7 +1061,7 @@ export async function listJobs(options: {
 /** Runs queued or going right now, for the overview. */
 export async function activeJobs() {
   const rows = await db.job.findMany({
-    where: { status: { in: [...ACTIVE_STATUSES] } },
+    where: withStatus(ACTIVE_STATUSES),
     select: jobListSelect,
     orderBy: [{ status: "desc" }, { createdAt: "asc" }],
     take: 20,
@@ -992,7 +1072,7 @@ export async function activeJobs() {
 /** The last runs that ended, for the overview. */
 export async function recentRuns(take = 6) {
   const rows = await db.job.findMany({
-    where: { status: { in: ["SUCCEEDED", "FAILED", "CANCELED"] } },
+    where: withStatus(["SUCCEEDED", "FAILED", "CANCELED"]),
     select: jobListSelect,
     orderBy: [{ finishedAt: "desc" }, { id: "desc" }],
     take,
@@ -1006,6 +1086,7 @@ export async function getJob(id: string) {
     select: {
       ...jobListSelect,
       heartbeatAt: true,
+      parentId: true,
       requestedById: true,
       restoreTarget: true,
       restoreDbUser: true,
@@ -1046,8 +1127,11 @@ export async function getJob(id: string) {
       ? await db.storageConnection.findUnique({ where: { id: storageIdsOf(row.storageIds)[0] ?? "" }, select: { name: true } })
       : null;
   const artifacts = row.artifacts.map((copy) => ({ ...copy, size: Number(copy.size) }));
+  const { children, ...rest } = row;
   return {
-    ...row,
+    ...rest,
+    status: effectiveStatus(row),
+    batch: batchOf(row, children),
     bytesDone: Number(row.bytesDone),
     bytesTotal: row.bytesTotal === null ? null : Number(row.bytesTotal),
     artifacts,

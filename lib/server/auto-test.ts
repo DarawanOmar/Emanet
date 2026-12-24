@@ -1,8 +1,8 @@
 import type { TestFrequency } from "@/lib/generated/prisma/client";
 import { openSecret } from "@/lib/server/crypto";
-import { MAX_STORAGES } from "@/lib/storages";
 import { db } from "@/lib/server/db";
 import { ACTIVE_STATUSES } from "@/lib/server/jobs";
+import { newestBackups } from "@/lib/server/newest";
 import { ONLINE_WINDOW_MS } from "@/lib/server/overview";
 import { enqueueRestore } from "@/lib/server/restore";
 
@@ -11,6 +11,8 @@ import { enqueueRestore } from "@/lib/server/restore";
  * into a temporary place, checked and removed (the "Test only" restore). They
  * run while the server has nothing else to do. A passed test only shows on
  * the policy; a failed one is alerted on, and tried once more a day later.
+ * With all databases in one policy, each has its own date, and the policy's is
+ * when the first of them is due: they are tested one after the other.
  */
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -51,30 +53,42 @@ export async function queueDueTests(now = new Date()) {
       nextTestAt: true,
       testDbUser: true,
       testDbPasswordEnc: true,
-      artifacts: {
-        where: { status: "VERIFIED" },
-        orderBy: { createdAt: "desc" },
-        // The newest backup, and its copies in the other storages.
-        take: MAX_STORAGES,
-        select: { id: true, jobId: true, storage: { select: { status: true } } },
-      },
-      jobs: {
-        where: { kind: "RESTORE", trigger: "SCHEDULE" },
-        orderBy: { createdAt: "desc" },
-        take: 1,
-        select: { status: true, attempt: true, maxAttempts: true },
-      },
+      databases: { select: { id: true, name: true, nextTestAt: true, missingSince: true } },
     },
   });
+  const newest = await newestBackups(due.map((policy) => policy.id));
 
   const taken = new Set<string>();
   let queued = 0;
   for (const policy of due) {
-    const [newest] = policy.artifacts;
+    if (policy.testEvery === "OFF" || taken.has(policy.serverId)) continue;
+    // The database that has waited longest, among those that are due.
+    const there = policy.databases.filter((row) => !row.missingSince && newest.some((b) => b.policyId === policy.id && b.database === row.name));
+    const [row] = there
+      .filter((one) => !one.nextTestAt || one.nextTestAt <= now)
+      .sort((a, b) => (a.nextTestAt?.getTime() ?? 0) - (b.nextTestAt?.getTime() ?? 0) || (a.name < b.name ? -1 : 1));
+    /** When the policy is due again, once this test (or none) has been queued. */
+    const nextOf = (tested: string | null, at: Date) => {
+      const dates = there.map((one) => (one.id === tested ? at : one.nextTestAt));
+      return dates.length === 0 ? at : new Date(Math.min(...dates.map((date) => (date ?? policy.nextTestAt!).getTime())));
+    };
+    const later = new Date(now.getTime() + EVERY_MS[policy.testEvery]);
+    if (there.length > 0 && !row) {
+      await db.backupPolicy.updateMany({ where: { id: policy.id, nextTestAt: policy.nextTestAt }, data: { nextTestAt: nextOf(null, later) } });
+      continue;
+    }
+    const backup = newest.find((b) => b.policyId === policy.id && b.database === (row?.name ?? null));
+    if (!backup) continue;
+    const copies = await db.artifact.findMany({
+      where: { status: "VERIFIED", OR: [{ id: backup.id }, ...(backup.jobId ? [{ jobId: backup.jobId }] : [])] },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, storage: { select: { status: true } } },
+    });
     // A storage that's failing has its own alert, and would only fail the test: another copy is used, if there is one.
-    const artifact = policy.artifacts.find((copy) => (copy === newest || (copy.jobId && copy.jobId === newest.jobId)) && copy.storage.status !== "FAILED");
-    if (policy.testEvery === "OFF" || taken.has(policy.serverId) || !artifact) continue;
-    if (now.getTime() - policy.nextTestAt!.getTime() < PATIENCE_MS) {
+    const artifact = copies.find((copy) => copy.storage.status !== "FAILED");
+    if (!artifact) continue;
+    const since = Math.max(policy.nextTestAt!.getTime(), row?.nextTestAt?.getTime() ?? 0);
+    if (now.getTime() - since < PATIENCE_MS) {
       const soon = await db.backupPolicy.count({
         where: { serverId: policy.serverId, paused: false, nextRunAt: { lte: new Date(now.getTime() + QUIET_MS) } },
       });
@@ -82,12 +96,20 @@ export async function queueDueTests(now = new Date()) {
     }
 
     // Only the process that moves nextTestAt on queues the test.
+    if (row) {
+      const mine = await db.policyDatabase.updateMany({ where: { id: row.id, nextTestAt: row.nextTestAt }, data: { nextTestAt: later } });
+      if (mine.count !== 1) continue;
+    }
     const moved = await db.backupPolicy.updateMany({
       where: { id: policy.id, paused: false, nextTestAt: policy.nextTestAt },
-      data: { nextTestAt: new Date(now.getTime() + EVERY_MS[policy.testEvery]) },
+      data: { nextTestAt: nextOf(row?.id ?? null, later) },
     });
     if (moved.count !== 1) continue;
-    const [last] = policy.jobs;
+    const last = await db.job.findFirst({
+      where: { policyId: policy.id, kind: "RESTORE", trigger: "SCHEDULE", database: row?.name ?? null },
+      orderBy: { createdAt: "desc" },
+      select: { status: true, attempt: true, maxAttempts: true },
+    });
     const again = last?.status === "FAILED" && last.attempt < last.maxAttempts;
     const result = await enqueueRestore(
       {
@@ -108,7 +130,9 @@ export async function queueDueTests(now = new Date()) {
       taken.add(policy.serverId);
     } else {
       console.warn(`[auto-test] ${policy.name}: ${result.error}`);
-      await db.backupPolicy.updateMany({ where: { id: policy.id, testEvery: { not: "OFF" } }, data: { nextTestAt: new Date(now.getTime() + REFUSED_MS) } });
+      const again = new Date(now.getTime() + REFUSED_MS);
+      if (row) await db.policyDatabase.updateMany({ where: { id: row.id }, data: { nextTestAt: again } });
+      await db.backupPolicy.updateMany({ where: { id: policy.id, testEvery: { not: "OFF" } }, data: { nextTestAt: again } });
     }
   }
   return queued;

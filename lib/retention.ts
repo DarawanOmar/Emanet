@@ -77,17 +77,35 @@ export type StoredCopy = {
   jobId: string | null;
   storageId: string;
   createdAt: Date;
-  /** A restore is reading it right now. */
+  /** Never let go for now: a restore is reading it, or its database is gone from the server. */
   inUse: boolean;
+  /** For a policy that backs up all databases: each has its own backups to count. */
+  database?: string | null;
 };
+
+/** The copies of each database apart; all together for a policy with one source. */
+export function byDatabase<T extends { database?: string | null }>(rows: T[]): T[][] {
+  const groups = new Map<string | null, T[]>();
+  for (const row of rows) {
+    const key = row.database ?? null;
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
+  }
+  return [...groups.values()];
+}
 
 /**
  * Which copies the policy's rule lets go. The rule counts backups, not files:
  * one kept in several storages is one backup, and goes from all. In each storage
  * the policy uses now, the newest verified copy stays whatever the rule says,
- * so a storage that misses the latest backup isn't emptied.
+ * so a storage that misses the latest backup isn't emptied. Each database counts on its own.
  */
 export function expiredCopies(rule: RetentionRule, storageIds: string[], verified: StoredCopy[], now = new Date()): Set<string> {
+  return new Set(byDatabase(verified).flatMap((copies) => [...expiredOfOne(rule, storageIds, copies, now)]));
+}
+
+function expiredOfOne(rule: RetentionRule, storageIds: string[], verified: StoredCopy[], now: Date): Set<string> {
   const points = new Map(verified.map((copy) => [backupKey(copy), { id: backupKey(copy), createdAt: copy.createdAt }]));
   const expired = expiredIds(rule, [...points.values()], now);
   const sorted = newestFirst(verified);
@@ -95,7 +113,7 @@ export function expiredCopies(rule: RetentionRule, storageIds: string[], verifie
   return new Set(verified.filter((copy) => expired.has(backupKey(copy)) && !kept.has(copy.id) && !copy.inUse).map((copy) => copy.id));
 }
 
-export type PreviewItem = { id: string; createdAt: Date; size: number; goes: boolean; tiers: Tier[] };
+export type PreviewItem = { id: string; createdAt: Date; size: number; goes: boolean; tiers: Tier[]; database: string | null };
 
 /** What a rule would do to the backups there are now, newest first. One that stays in any storage stays. */
 export function previewRule(rule: RetentionRule, storageIds: string[], copies: Array<StoredCopy & { size: number }>, now: Date) {
@@ -103,12 +121,14 @@ export function previewRule(rule: RetentionRule, storageIds: string[], copies: A
   const items = new Map<string, PreviewItem>();
   for (const copy of newestFirst(copies)) {
     const id = backupKey(copy);
-    const item = items.get(id) ?? { id, createdAt: copy.createdAt, size: copy.size, goes: true, tiers: [] };
+    const item = items.get(id) ?? { id, createdAt: copy.createdAt, size: copy.size, goes: true, tiers: [], database: copy.database ?? null };
     if (!expired.has(copy.id)) item.goes = false;
     items.set(id, item);
   }
   if (rule.retentionMode === "TIERED") {
-    for (const [id, tiers] of keptTiers(rule, [...items.values()])) items.get(id)!.tiers = tiers;
+    for (const group of byDatabase([...items.values()])) {
+      for (const [id, tiers] of keptTiers(rule, group)) items.get(id)!.tiers = tiers;
+    }
   }
   const list = [...items.values()];
   return {

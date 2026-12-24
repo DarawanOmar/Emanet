@@ -129,7 +129,7 @@ export async function importMysql({ client, login }: Mysql, db: string, input: S
   const strip = new StripDefiners();
   await feed(
     client,
-    [`--defaults-extra-file=${login}`, "--default-character-set=utf8mb4", "--max-allowed-packet=1G", db],
+    [`--defaults-extra-file=${login}`, "--default-character-set=utf8mb4", "--max-allowed-packet=1G", "--", db],
     [...input, strip],
     signal,
     { watch },

@@ -322,6 +322,10 @@ export function EmanetGuide({ appUrl }: { appUrl: string }) {
               <C>LOCK TABLES</C> on the database, plus <C>SHOW_ROUTINE</C> on MySQL 8.
             </p>
             <p className="text-warn">
+              For a policy that backs up all databases, give the same on <C>*.*</C>: MySQL doesn’t even list the ones an
+              account can’t read.
+            </p>
+            <p className="text-warn">
               Without <C>SHOW_ROUTINE</C>, mysqldump leaves stored procedures out of the backup without any error.
             </p>
           </Tile>
@@ -427,7 +431,7 @@ export function EmanetGuide({ appUrl }: { appUrl: string }) {
         n="05"
         label="A backup run"
         title="One backup, from start to finish"
-        intro="Everything starts with a backup policy. A policy says what to back up (one MySQL or PostgreSQL database, or one folder with optional exclusions), on which server, when (daily, weekly, monthly or a custom schedule, in your time zone), to which storage, how much to compress (gzip level 1 to 9), whether to encrypt, and how long to keep the backups. Each time a policy runs, that’s a run (a job), and you can follow it in History."
+        intro="Everything starts with a backup policy. A policy says what to back up (one MySQL or PostgreSQL database, all databases of a server, or one folder with optional exclusions), on which server, when (daily, weekly, monthly or a custom schedule, in your time zone), to which storage, how much to compress (gzip level 1 to 9), whether to encrypt, and how long to keep the backups. Each time a policy runs, that’s a run (a job), and you can follow it in History."
       >
         <div className="flex flex-wrap items-center gap-2 px-1" aria-label="Status of a run">
           <Status>QUEUED</Status>

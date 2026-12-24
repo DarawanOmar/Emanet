@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
+import { EOL } from "node:os";
 import path from "node:path";
 import { Transform, type TransformCallback } from "node:stream";
 import { LineBlocks } from "./lines";
@@ -116,7 +117,9 @@ export function pgEnv(passFile: string | null): NodeJS.ProcessEnv {
  * picks the cluster.
  */
 export function connArgs(login: PgLogin, database: string) {
-  const base = ["--no-password", "--port", String(login.port), `--dbname=${database}`];
+  // libpq takes a name with "=" or "://" in it for a connection string: such a name goes in one, quoted.
+  const dbname = /^[\w$-]+$/.test(database) ? database : `dbname='${database.replace(/[\\']/g, "\\$&")}'`;
+  const base = ["--no-password", "--port", String(login.port), `--dbname=${dbname}`];
   return login.socket ? base : ["--host", login.host, "--username", login.user, ...base];
 }
 
@@ -171,7 +174,7 @@ export function pgQuery(psql: PgTool, login: PgLogin, env: NodeJS.ProcessEnv, da
     child.stderr.setEncoding("utf8").on("data", (text: string) => (err = (err + text).slice(-4000)));
     child.on("error", reject);
     child.on("close", (code) => {
-      if (code === 0) return resolve(out.split("\n").filter(Boolean).map((line) => line.split("\t")));
+      if (code === 0) return resolve(out.split(EOL).filter(Boolean).map((line) => line.split("\t")));
       const detail = errorDetail(err, `exit ${code}`);
       const message = `psql: ${detail}`;
       reject(setupProblem(detail) ? new SetupError(message) : new Error(message));

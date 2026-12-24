@@ -1,3 +1,4 @@
+import { withDatabases } from "@/lib/databases";
 import { formatBytes } from "@/lib/format";
 import { db } from "@/lib/server/db";
 import { notify } from "@/lib/server/notifications";
@@ -60,13 +61,14 @@ export async function checkBackupSize(jobId: string) {
         format: true,
         createdAt: true,
         policyId: true,
+        database: true,
         policy: { select: { name: true, server: { select: { name: true } } } },
       },
     });
     if (!made || !savedSource(made.source)) return;
     const source = JSON.stringify(made.source);
     const rows = await db.artifact.findMany({
-      where: { policyId: made.policyId, format: made.format, verifiedAt: { not: null }, createdAt: { lt: made.createdAt }, NOT: { jobId } },
+      where: { policyId: made.policyId, database: made.database, format: made.format, verifiedAt: { not: null }, createdAt: { lt: made.createdAt }, NOT: { jobId } },
       orderBy: { createdAt: "desc" },
       take: LOOK_BACK,
       select: { id: true, jobId: true, size: true, source: true },
@@ -81,7 +83,15 @@ export async function checkBackupSize(jobId: string) {
     if (!found) return;
     // First of all: from here on nothing older is deleted (retention.ts).
     if (found.change === "SHRANK") {
-      await db.backupPolicy.update({ where: { id: made.policyId }, data: { cleanHoldAt: new Date(), cleanHoldJobId: jobId } });
+      const hold = { cleanHoldAt: new Date(), cleanHoldJobId: jobId };
+      if (made.database === null) await db.backupPolicy.update({ where: { id: made.policyId }, data: hold });
+      else {
+        await db.policyDatabase.upsert({
+          where: { policyId_name: { policyId: made.policyId, name: made.database } },
+          create: { policyId: made.policyId, name: made.database, lastSeenAt: new Date(), ...hold },
+          update: hold,
+        });
+      }
     }
     await db.jobEvent.create({
       data: {
@@ -89,13 +99,13 @@ export async function checkBackupSize(jobId: string) {
         level: "WARN",
         stage: "VERIFY",
         message: `Unusual size: ${formatBytes(size)}. The backups before it were around ${formatBytes(found.usual)}.${
-          found.change === "SHRANK" ? " No older backup of this policy is deleted until you confirm this one is fine." : ""
+          found.change === "SHRANK" ? " No older backup of it is deleted until you confirm this one is fine." : ""
         }`,
       },
     });
     await notify("BACKUP_SIZE", {
       jobId,
-      policyName: made.policy.name,
+      policyName: withDatabases(made.policy.name, [made.database]),
       serverName: made.policy.server.name,
       change: found.change,
       size,

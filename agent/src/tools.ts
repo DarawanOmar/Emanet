@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
+import { EOL } from "node:os";
 import path from "node:path";
 import { SetupError } from "./reporter";
 
@@ -77,6 +78,7 @@ export function dumpArgs(loginFile: string, database: string, extraArgs: string[
     "--default-character-set=utf8mb4",
     ...extraArgs,
     // No --databases: the dump has no CREATE DATABASE / USE, so it restores under any name.
+    "--",
     database,
   ];
 }
@@ -106,7 +108,8 @@ export const setupProblem = (text: string) =>
 /** Runs SQL and returns the result rows (tab-separated columns). */
 export function runSql(tool: Tool, loginFile: string, sql: string, signal?: AbortSignal): Promise<string[][]> {
   return new Promise((resolve, reject) => {
-    const child = spawn(tool.command, [`--defaults-extra-file=${loginFile}`, "-N", "-B", "-e", sql], {
+    // Names and values in any language: some clients (MariaDB's) would read them as latin1.
+    const child = spawn(tool.command, [`--defaults-extra-file=${loginFile}`, "--default-character-set=utf8mb4", "-N", "-B", "-e", sql], {
       stdio: ["ignore", "pipe", "pipe"],
       signal,
     });
@@ -116,7 +119,7 @@ export function runSql(tool: Tool, loginFile: string, sql: string, signal?: Abor
     child.stderr.setEncoding("utf8").on("data", (text: string) => (err = (err + text).slice(-4000)));
     child.on("error", reject);
     child.on("close", (code) => {
-      if (code === 0) return resolve(out.split("\n").filter(Boolean).map((line) => line.split("\t")));
+      if (code === 0) return resolve(out.split(EOL).filter(Boolean).map((line) => line.split("\t")));
       const detail = errorDetail(err, `exit ${code}`);
       const message = `${tool.command}: ${detail}`;
       reject(setupProblem(detail) ? new SetupError(message) : new Error(message));
